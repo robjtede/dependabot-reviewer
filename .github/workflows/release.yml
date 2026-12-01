@@ -105,7 +105,7 @@ jobs:
           cache: false
 
       - name: Set up cross-compilation toolchain
-        uses: taiki-e/setup-cross-toolchain-action@v1.42.0
+        uses: taiki-e/setup-cross-toolchain-action@v1.43.1
         with:
           target: ${{ matrix.target }}
 
