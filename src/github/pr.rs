@@ -20,18 +20,19 @@ pub struct PrInfo {
 }
 
 pub fn parse_dep_update(title: &str, head_ref: &str) -> Option<DepUpdate> {
-    // Handles common Dependabot titles such as:
-    // "build(deps): bump tokio from 1.0.0 to 1.44.1"
-    // "Bump actions/setup-node from 3 to 4"
     let lower = title.to_ascii_lowercase();
-    let bump_index = lower.find("bump ")?;
-    let bump_part = title.get(bump_index + "bump ".len()..)?;
-    let bump_part_lower = lower.get(bump_index + "bump ".len()..)?;
+    let (subject, versions_part_lower) = lower.split_once(" from ")?;
+    let name_after = |prefix: &str, verb: &str| {
+        let start = prefix.find(verb)? + verb.len();
+        title.get(start..prefix.len())
+    };
+    let dep_name = subject
+        .strip_suffix(" requirement")
+        .and_then(|prefix| name_after(prefix, "update "))
+        .or_else(|| name_after(subject, "bump "))?
+        .trim();
 
-    let from_index = bump_part_lower.find(" from ")?;
-    let dep_name = bump_part.get(..from_index)?.trim().to_string();
-    let versions_part = bump_part.get(from_index + " from ".len()..)?;
-    let versions_part_lower = bump_part_lower.get(from_index + " from ".len()..)?;
+    let versions_part = title.get(subject.len() + " from ".len()..)?;
 
     let to_index = versions_part_lower.find(" to ")?;
     let from_version = versions_part.get(..to_index)?.trim();
@@ -49,7 +50,7 @@ pub fn parse_dep_update(title: &str, head_ref: &str) -> Option<DepUpdate> {
 
     Some(DepUpdate {
         dep_type,
-        dep_name,
+        dep_name: dep_name.to_owned(),
         from_version: from_version.to_owned(),
         to_version,
     })
@@ -94,6 +95,19 @@ mod tests {
         assert_eq!(parsed.dep_type, "cargo");
         assert_eq!(parsed.dep_name, "tokio");
         assert_eq!(parsed.to_version, "1.50.0");
+    }
+
+    #[test]
+    fn parses_cargo_requirement_update() {
+        let parsed = parse_dep_update(
+            "chore(deps): update hashbrown requirement from 0.13 to 0.17",
+            "dependabot/cargo/hashbrown-0.17",
+        )
+        .expect("expected requirement update to parse");
+
+        assert_eq!(parsed.dep_name, "hashbrown");
+        assert_eq!(parsed.from_version, "0.13");
+        assert_eq!(parsed.to_version, "0.17");
     }
 
     #[test]
