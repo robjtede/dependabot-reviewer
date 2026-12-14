@@ -16,6 +16,10 @@ use crate::{
 
 #[derive(Debug, Display)]
 pub(super) enum MergeSkipped {
+    #[display("The commit changed. Refresh and review the new commit.")]
+    HeadChanged,
+    #[display("No merge method is available. Check the repository settings.")]
+    NoMergeMethod,
     #[display("Skipped because an earlier merge result is not confirmed. Check the pull request before trying again.")]
     Unconfirmed,
     #[display("Skipped because waiting for merge results was cancelled")]
@@ -49,15 +53,13 @@ impl App {
             return error;
         }
 
-        let message = if matches!(
+        let message = if let Some(reason) = pr_blocker(&error) {
+            format!("Blocked: {reason}")
+        } else if matches!(
             error.downcast_ref::<AsyncMergeError>(),
             Some(AsyncMergeError::Unconfirmed)
         ) {
-            "Merge result unconfirmed; check the pull request".to_owned()
-        } else if let Some(AsyncMergeError::Failed { message }) =
-            error.downcast_ref::<AsyncMergeError>()
-        {
-            format!("Merge failed: {message}")
+            "Merge result unconfirmed. Check the pull request before retrying.".to_owned()
         } else {
             "Approval or merge failed; check the pull request".to_owned()
         };
@@ -121,19 +123,75 @@ fn finish_rebase_recovery(
             error.attach(RebaseRequested)
         }
         Ok(false) => error,
-        Err(rebase_error) => error.attach(format!(
-            "Could not request a Dependabot rebase: {rebase_error:?}"
-        )),
+        Err(rebase_error) => rebase_error.attach("Could not request a Dependabot rebase"),
     }
 }
 
-pub(super) fn is_reportable_merge_failure(error: &Report<AppError>) -> bool {
+fn pr_blocker(error: &Report<AppError>) -> Option<&str> {
+    if !matches!(error.current_context(), AppError::ApproveMerge) {
+        return None;
+    }
+
+    match error.downcast_ref::<octocrab::Error>() {
+        Some(octocrab::Error::GitHub { source, .. })
+            if matches!(source.status_code.as_u16(), 400 | 405 | 409 | 422) =>
+        {
+            Some(&source.message)
+        }
+        Some(octocrab::Error::Graphql { source, .. }) => {
+            source.0.first().map(|error| error.message.as_str())
+        }
+        None if error.downcast_ref::<io::Error>().is_none() => {
+            match error.downcast_ref::<AsyncMergeError>()? {
+                AsyncMergeError::Failed { message } => Some(message),
+                AsyncMergeError::Unconfirmed => {
+                    Some("A merge is pending. Check the pull request before retrying.")
+                }
+            }
+        }
+        _ => None,
+    }
+}
+
+fn is_reportable_merge_failure(error: &Report<AppError>) -> bool {
     error.downcast_ref::<RebaseRequested>().is_none()
         && error.downcast_ref::<MergeWaitCancelled>().is_none()
         && !matches!(
             error.downcast_ref::<MergeSkipped>(),
             Some(MergeSkipped::Cancelled)
         )
+}
+
+pub(super) fn finish_merge_batch<'a>(
+    failures: impl Iterator<Item = (&'a ReviewItem, Report<AppError>)>,
+) -> Result<(), Report<AppError>> {
+    let mut attention = Vec::new();
+    let mut errors = Vec::new();
+
+    for (info, error) in failures {
+        if !is_reportable_merge_failure(&error) {
+            continue;
+        }
+
+        let pr = format!("{}#{}", info.repo, info.pr.number);
+        if error.downcast_ref::<MergeSkipped>().is_some() || pr_blocker(&error).is_some() {
+            attention.push(pr);
+        } else {
+            errors.push(error.attach(pr));
+        }
+    }
+
+    if !attention.is_empty() {
+        println!("PRs that need attention: {}", attention.join(", "));
+    }
+
+    match errors
+        .into_iter()
+        .reduce(|report, error| report.attach(format!("{error:?}")))
+    {
+        Some(report) => Err(report),
+        None => Ok(()),
+    }
 }
 
 async fn offer_rebase(

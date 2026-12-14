@@ -41,6 +41,8 @@ The default action skips failing CI. Pending PRs can use auto-merge where availa
 
 The tool watches queued PRs and reports the merge result. Press Ctrl+C to stop waiting and skip outstanding submissions. GitHub can still process submitted requests. If a direct merge cannot be confirmed, check the PR before trying again.
 
+If a PR needs a new review, a rebase, or another manual action, the tool prints the reason and lists the PR at the end of the run. A blocked PR alone does not cause a nonzero exit status. Check the output to see which PRs merged.
+
 Interactive runs offer to mark notifications as done only for confirmed merges. The default is **No**. Dry runs and non-interactive runs leave notifications alone.
 
 ### Other actions

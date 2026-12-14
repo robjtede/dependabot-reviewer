@@ -3,6 +3,7 @@ use octocrab::{models::pulls::ReviewAction, params::pulls::MergeMethod};
 use serde::{Deserialize, Serialize};
 
 use super::{
+    merge_batch::MergeSkipped,
     status_rows::{update_merge_status, PrStatusRows},
     App, ReviewItem,
 };
@@ -75,10 +76,7 @@ impl App {
             .fetch_merge_queue_status(&item.owner, &item.repo_name, pr.number, &pr.base_ref_name)
             .await?;
         if status.head_oid != pr.head_sha {
-            return Err(Report::new(AppError::ApproveMerge).attach(format!(
-                "PR #{} changed since it was listed. Refresh and review the new commit.",
-                pr.number
-            )));
+            return Err(Report::new(AppError::ApproveMerge).attach(MergeSkipped::HeadChanged));
         }
 
         let mode = status.plan(pr.ci_status, allow_auto_merge, allow_non_passing_ci);
@@ -129,11 +127,13 @@ impl App {
         };
 
         let outcome = match action {
-            MergeAction::Direct => {
-                self.direct_merge_pull_request(item, method, statuses)
-                    .await?;
-                ApprovalOutcome::Merged
-            }
+            MergeAction::Direct => match self
+                .submit_merge(item, MergeOperation::Direct(method), statuses)
+                .await?
+            {
+                MergeOutcome::Merged => ApprovalOutcome::Merged,
+                MergeOutcome::Enqueued => ApprovalOutcome::ApprovedAndWaiting,
+            },
             MergeAction::Enqueue => match self.enqueue_pull_request(item, statuses).await? {
                 EnqueuePullRequestOutcome::Merged => ApprovalOutcome::Merged,
                 EnqueuePullRequestOutcome::Queued => ApprovalOutcome::ApprovedAndWaiting,
@@ -215,22 +215,6 @@ impl App {
         .await
     }
 
-    async fn direct_merge_pull_request(
-        &self,
-        item: &ReviewItem,
-        method: MergeMethod,
-        statuses: Option<&PrStatusRows>,
-    ) -> Result<(), Report<AppError>> {
-        match self
-            .submit_merge(item, MergeOperation::Direct(method), statuses)
-            .await?
-        {
-            MergeOutcome::Merged => Ok(()),
-            MergeOutcome::Enqueued => Err(Report::new(AppError::ApproveMerge)
-                .attach("Pull request is in the merge queue; direct merge is not complete")),
-        }
-    }
-
     async fn enqueue_pull_request(
         &self,
         item: &ReviewItem,
@@ -305,16 +289,16 @@ fn awaiting_required_checks(message: &str) -> bool {
 
 pub(super) fn preferred_merge_method(
     repo_info: &octocrab::models::Repository,
-) -> Result<MergeMethod, Report<AppError>> {
+) -> Option<MergeMethod> {
     match (
         repo_info.allow_merge_commit,
         repo_info.allow_squash_merge,
         repo_info.allow_rebase_merge,
     ) {
-        (Some(true), _, _) => Ok(MergeMethod::Merge),
-        (Some(false), Some(true), _) => Ok(MergeMethod::Squash),
-        (Some(false), Some(false), Some(true)) => Ok(MergeMethod::Rebase),
-        _ => Err(Report::new(AppError::ApproveMerge)).attach("No merge method available"),
+        (Some(true), _, _) => Some(MergeMethod::Merge),
+        (Some(false), Some(true), _) => Some(MergeMethod::Squash),
+        (Some(false), Some(false), Some(true)) => Some(MergeMethod::Rebase),
+        _ => None,
     }
 }
 

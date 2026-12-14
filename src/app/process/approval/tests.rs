@@ -3,7 +3,8 @@ use std::{assert_matches, time::Duration};
 use super::*;
 use crate::app::{
     merge_results::{fetch_merge_progress, monitor_merge_results, MergeWaitCancelled},
-    process::test_support::*,
+    process::{merge_batch::finish_merge_batch, test_support::*},
+    state::ReviewState,
 };
 
 fn queue_snapshot(uses_queue: bool, queued: bool) -> String {
@@ -27,16 +28,95 @@ fn approval_review() -> String {
     r#"{"id":1,"node_id":"review-id","html_url":"https://example.com/review/1"}"#.to_owned()
 }
 
+const REPO: &str = r#"{"id":1,"name":"repo","url":"https://api.github.com/repos/example/repo","allow_merge_commit":true}"#;
+
 #[tokio::test]
-async fn a_batch_distinguishes_approved_skipped_and_already_queued_updates() {
-    use crate::{
-        app::state::ReviewState,
-        github::{parse_dep_update, CiStatus},
-    };
-    let repo = r#"{"id":1,"name":"repo","url":"https://api.github.com/repos/example/repo","allow_merge_commit":true}"#;
+async fn batch_distinguishes_blocked_prs_from_authentication_errors() {
+    let closed = r#"{"data":{"repository":{"pullRequest":{"state":"CLOSED","mergeable":"UNKNOWN","mergeStateStatus":"UNKNOWN","commits":{"nodes":[]}}}}}"#;
+    for (queued, status, body) in [
+        (false, 422, r#"{"message":"Review cannot be submitted"}"#),
+        (true, 200, closed),
+        (false, 401, r#"{"message":"Bad credentials"}"#),
+    ] {
+        let (octocrab, server) = rebase_test_client(vec![
+            (200, REPO.to_owned()),
+            (200, queue_snapshot(queued, queued)),
+            (status, body.to_owned()),
+        ])
+        .await;
+        let app = merge_test_app(octocrab);
+        let mut urls = std::collections::HashSet::new();
+        let result = app
+            .approve_batch(
+                &[merge_info()],
+                false,
+                &mut ReviewState::default(),
+                camino::Utf8Path::new("unused"),
+                &mut urls,
+            )
+            .await;
+
+        if status == 401 {
+            let error = result.expect_err("authentication failure");
+            assert!(format!("{error:?}").contains("Bad credentials"));
+        } else {
+            result.expect("PR needs manual attention");
+        }
+
+        assert!(urls.is_empty());
+        assert_eq!(server.await.expect("test server").len(), 3);
+    }
+}
+
+#[tokio::test]
+async fn batch_skips_unavailable_merge_methods_and_changed_commits_without_approving() {
+    for dry_run in [false, true] {
+        let (octocrab, server) = rebase_test_client(vec![
+            (200, REPO.replace("true", "false")),
+            (200, REPO.to_owned()),
+            (200, queue_snapshot(false, false)),
+        ])
+        .await;
+        let mut app = merge_test_app(octocrab);
+        app.cli.dry_run = dry_run;
+
+        let mut changed = merge_info();
+        changed.repo = "example/other".to_owned();
+        changed.repo_name = "other".to_owned();
+        changed.pr.head_sha = "old-head".to_owned();
+
+        let mut urls = std::collections::HashSet::new();
+        app.approve_batch(
+            &[merge_info(), changed],
+            false,
+            &mut ReviewState::default(),
+            camino::Utf8Path::new("unused"),
+            &mut urls,
+        )
+        .await
+        .expect("skip both PRs");
+
+        assert!(urls.is_empty());
+        let requests = server.await.expect("test server");
+        assert!(requests
+            .last()
+            .expect("inspection")
+            .contains("MergeQueueStatus"));
+    }
+}
+
+#[tokio::test]
+async fn a_batch_continues_after_a_rejected_merge_and_records_only_successful_updates() {
+    use crate::github::{parse_dep_update, CiStatus};
     let merged = r#"{"data":{"repository":{"pullRequest":{"state":"MERGED","mergeable":"MERGEABLE","mergeStateStatus":"CLEAN","mergeQueueEntry":null,"autoMergeRequest":null,"commits":{"nodes":[]}}}}}"#;
     let (octocrab, server) = rebase_test_client(vec![
-        (200, repo.to_owned()),
+        (200, REPO.to_owned()),
+        (200, queue_snapshot(false, false)),
+        (200, approval_review()),
+        (
+            400,
+            r#"{"status":"failed","details":{"message":"Required review is missing"}}"#.to_owned(),
+        ),
         (200, queue_snapshot(false, false)),
         (200, approval_review()),
         (
@@ -54,6 +134,7 @@ async fn a_batch_distinguishes_approved_skipped_and_already_queued_updates() {
         .expect("path")
         .join("state.toml");
     let items = [
+        (13, "blocked", CiStatus::Passing),
         (12, "foo", CiStatus::Passing),
         (11, "bar", CiStatus::Pending),
         (10, "baz", CiStatus::Pending),
@@ -75,10 +156,11 @@ async fn a_batch_distinguishes_approved_skipped_and_already_queued_updates() {
             .iter()
             .filter(|request| request.contains("/reviews "))
             .count(),
-        1
+        2
     );
 
     let saved = ReviewState::load_from_path(&path).expect("saved approvals");
+    assert_eq!(saved.highest_approved_for("cargo", "blocked"), None);
     assert_eq!(saved.highest_approved_for("cargo", "foo"), Some("2"));
     assert_eq!(saved.highest_approved_for("cargo", "bar"), None);
     assert_eq!(saved.highest_approved_for("cargo", "baz"), None);
@@ -248,13 +330,19 @@ async fn direct_merge_uses_async_api_and_waits_for_completion() {
     .await;
     let app = merge_test_app(octocrab);
 
-    tokio::time::timeout(
+    let outcome = tokio::time::timeout(
         Duration::from_secs(15),
-        app.direct_merge_pull_request(&merge_info(), MergeMethod::Squash, None),
+        app.submit_merge(
+            &merge_info(),
+            MergeOperation::Direct(MergeMethod::Squash),
+            None,
+        ),
     )
     .await
     .expect("merge completed within the test deadline")
     .expect("async merge completed");
+
+    assert_matches!(outcome, MergeOutcome::Merged);
 
     let requests = server.await.expect("test server");
     let submit = requests.first().expect("merge request");
@@ -358,21 +446,25 @@ async fn queue_insertion_distinguishes_already_merged_pull_requests() {
 }
 
 #[tokio::test]
-async fn direct_merge_does_not_report_queued_as_merged() {
-    let (octocrab, server) = rebase_test_client(vec![(
-        200,
-        r#"{"status":"enqueued","details":{"message":"Already queued"}}"#.to_owned(),
-    )])
+async fn direct_merge_watches_a_queued_result_instead_of_reporting_it_as_merged() {
+    let (octocrab, server) = rebase_test_client(vec![
+        (200, queue_snapshot(false, false)),
+        (200, approval_review()),
+        (
+            200,
+            r#"{"status":"enqueued","details":{"message":"Already queued"}}"#.to_owned(),
+        ),
+    ])
     .await;
     let app = merge_test_app(octocrab);
 
-    let error = app
-        .direct_merge_pull_request(&merge_info(), MergeMethod::Merge, None)
+    let outcome = app
+        .approve_and_merge(&merge_info(), (MergeMethod::Merge, false), false, None)
         .await
-        .expect_err("queue insertion is not a completed direct merge");
+        .expect("queue insertion");
 
-    assert!(format!("{error:?}").contains("direct merge is not complete"));
-    assert_eq!(server.await.expect("test server").len(), 1);
+    assert_matches!(outcome, ApprovalOutcome::ApprovedAndWaiting);
+    assert_eq!(server.await.expect("test server").len(), 3);
 }
 
 #[tokio::test]
@@ -663,6 +755,8 @@ async fn async_merge_rejects_existing_requests_with_different_options() {
             error.downcast_ref::<AsyncMergeError>(),
             Some(AsyncMergeError::Unconfirmed)
         );
+        finish_merge_batch(std::iter::once((&merge_info(), error)))
+            .expect("a conflicting pending request needs manual review");
         assert_eq!(server.await.expect("test server").len(), 1);
     }
 }
@@ -677,7 +771,11 @@ async fn direct_merge_does_not_resubmit_after_a_poll_failure() {
     let app = merge_test_app(octocrab);
 
     let error = app
-        .direct_merge_pull_request(&merge_info(), MergeMethod::Merge, None)
+        .submit_merge(
+            &merge_info(),
+            MergeOperation::Direct(MergeMethod::Merge),
+            None,
+        )
         .await
         .expect_err("unconfirmed merge result");
 

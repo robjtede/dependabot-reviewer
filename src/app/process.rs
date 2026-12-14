@@ -24,7 +24,7 @@ use octocrab::params::pulls::State as PullRequestState;
 
 use self::{
     approval::{preferred_merge_method, ApprovalOutcome},
-    merge_batch::{finish_cancelled_merge, is_reportable_merge_failure, process_merge_batch},
+    merge_batch::{finish_cancelled_merge, finish_merge_batch, process_merge_batch, MergeSkipped},
     rebase::select_rebase_items,
     review::{failing_ci_agent_prompt, review_badges},
     status_rows::{should_render_status_rows, PrStatusRows},
@@ -427,12 +427,12 @@ impl App {
                     .repos(&item.owner, &item.repo_name)
                     .get()
                     .await
-                    .change_context(AppError::ApproveMerge)
+                    .change_context(AppError::GitHubApi)
                     .attach_with(|| format!("Failed to get repo info for {}", item.repo))?;
-                entry.insert((
-                    preferred_merge_method(&repo)?,
-                    repo.allow_auto_merge == Some(true),
-                ));
+                entry.insert(
+                    preferred_merge_method(&repo)
+                        .map(|method| (method, repo.allow_auto_merge == Some(true))),
+                );
             }
         }
 
@@ -440,14 +440,26 @@ impl App {
             contexts
                 .get(item.repo.as_str())
                 .copied()
-                .ok_or_else(|| Report::new(AppError::ApproveMerge))
-                .attach_with(|| format!("Missing merge settings for {}", item.repo))
+                .flatten()
+                .ok_or_else(|| {
+                    Report::new(AppError::ApproveMerge).attach(MergeSkipped::NoMergeMethod)
+                })
         };
 
         if self.cli.dry_run {
             for item in items {
-                self.preview_approval(item, context(item)?, allow_non_passing_ci)
-                    .await?;
+                let preview = async {
+                    self.preview_approval(item, context(item)?, allow_non_passing_ci)
+                        .await
+                };
+
+                if let Err(error) = preview.await {
+                    if let Some(reason) = error.downcast_ref::<MergeSkipped>() {
+                        item.preview(&format!("skip ({reason})"));
+                    } else {
+                        return Err(error);
+                    }
+                }
             }
             return Ok(());
         }
@@ -567,34 +579,16 @@ impl App {
         };
         let (failures, results) = tokio::try_join!(submit_merges, watch_merges)?;
         merged_pr_urls.extend(queued_merges);
-        let mut merge_failures = failures;
 
         for info in results.cancelled {
             finish_cancelled_merge(info, pr_statuses.as_ref());
         }
 
-        merge_failures.extend(results.failures);
-
         if let Some(rows) = pr_statuses {
             rows.finish();
         }
-        merge_failures.retain(|(_, error)| is_reportable_merge_failure(error));
 
-        if !merge_failures.is_empty() {
-            let mut report = Report::new(AppError::ApproveMerge).attach(format!(
-                "{} of {} PR(s) failed or were skipped",
-                merge_failures.len(),
-                items.len(),
-            ));
-
-            for (info, error) in merge_failures {
-                report = report.attach(format!("{}#{}: {error:?}", info.repo, info.pr.number));
-            }
-
-            return Err(report);
-        }
-
-        Ok(())
+        finish_merge_batch(failures.into_iter().chain(results.failures))
     }
 
     async fn close_pull_request(
