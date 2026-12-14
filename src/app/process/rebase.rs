@@ -174,7 +174,7 @@ mod tests {
     #[test]
     fn multiple_repositories_include_repository_rebase_scope() {
         let mut review_items = review_items();
-        review_items.last_mut().expect("third PR").pr.ci_status = CiStatus::Unknown;
+        review_items.last_mut().expect("third PR").pr.ci_status = CiStatus::NoChecks;
 
         assert_eq!(
             rebase_scopes(&review_items),
@@ -225,7 +225,7 @@ mod tests {
     #[test]
     fn rebase_failing_ci_keeps_only_failing_prs() {
         let mut review_items = review_items();
-        review_items.push(review_item(10, "Bump bytes to 1.0.1", CiStatus::Unknown));
+        review_items.push(review_item(10, "Bump bytes to 1.0.1", CiStatus::NoChecks));
         review_items.push(review_item(9, "Bump futures to 0.3.32", CiStatus::Failing));
 
         let selected: Vec<_> = RebaseSelection::FailingCi

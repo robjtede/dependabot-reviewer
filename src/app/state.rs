@@ -6,10 +6,12 @@ use std::{
 
 use camino::{Utf8Path, Utf8PathBuf};
 use error_stack::{Report, ResultExt as _};
-use semver::Version;
 use serde::{Deserialize, Serialize};
 
-use crate::{error::AppError, github::DepUpdate};
+use crate::{
+    error::AppError,
+    github::{version, DepUpdate},
+};
 
 const STATE_FILE_NAME: &str = "state.toml";
 const APP_CONFIG_DIR: &str = "dependabot-reviewer";
@@ -145,7 +147,10 @@ impl ReviewState {
             return false;
         };
 
-        is_reviewed_or_older(&dep_update.to_version, highest)
+        matches!(
+            compare_versions(&dep_update.to_version, highest),
+            Some(Ordering::Less | Ordering::Equal)
+        )
     }
 
     pub(crate) fn record_approved(&mut self, dep_update: &DepUpdate) {
@@ -168,32 +173,36 @@ impl ReviewState {
     }
 }
 
-fn is_reviewed_or_older(candidate: &str, approved_highest: &str) -> bool {
-    match compare_versions(candidate, approved_highest) {
-        Some(Ordering::Less) | Some(Ordering::Equal) => true,
-        Some(Ordering::Greater) => false,
-        None => normalize_version(candidate) == normalize_version(approved_highest),
-    }
-}
-
 fn compare_versions(a: &str, b: &str) -> Option<Ordering> {
-    let a = parse_version(a)?;
-    let b = parse_version(b)?;
-    Some(a.cmp(&b))
-}
+    if a.trim().trim_start_matches('v') == b.trim().trim_start_matches('v') {
+        return Some(Ordering::Equal);
+    }
 
-fn parse_version(raw: &str) -> Option<Version> {
-    let normalized = normalize_version(raw);
-    Version::parse(&normalized).ok()
-}
-
-fn normalize_version(version: &str) -> String {
-    version.trim().trim_start_matches('v').to_string()
+    Some(version(a)?.cmp(&version(b)?))
 }
 
 #[cfg(test)]
 mod tests {
     use super::ReviewState;
+    use crate::github::parse_dep_update;
+
+    #[test]
+    fn approving_an_older_requirement_keeps_the_highest_reviewed_version() {
+        let update = |to| {
+            parse_dep_update(
+                &format!("Update hashbrown requirement from 0.12 to {to}"),
+                "dependabot/cargo/hashbrown",
+            )
+            .expect("requirement update")
+        };
+        let mut state = ReviewState::default();
+        state.record_approved(&update("0.17"));
+        state.record_approved(&update("0.9"));
+
+        assert!(state.is_previously_reviewed(&update("0.17")));
+        assert!(state.is_previously_reviewed(&update("0.13")));
+        assert!(!state.is_previously_reviewed(&update("0.18")));
+    }
 
     #[test]
     fn returns_none_when_default_orgs_are_not_configured() {

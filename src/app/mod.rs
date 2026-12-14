@@ -20,10 +20,7 @@ use error_stack::{Report, ResultExt as _};
 use octocrab::Octocrab;
 
 use self::state::ReviewState;
-use crate::{
-    cli::{Action, Cli},
-    error::AppError,
-};
+use crate::{cli::Cli, error::AppError};
 
 pub struct App {
     pub(crate) cli: Cli,
@@ -208,43 +205,14 @@ impl App {
             }
         };
 
-        let mut processed_pr_urls = HashSet::new();
+        let mut merged_pr_urls = HashSet::new();
         let result = self
-            .process_repositories(&selected_repos, &mut processed_pr_urls)
+            .process_repositories(&selected_repos, &mut merged_pr_urls)
             .await;
 
-        self.offer_notification_cleanup(&processed_pr_urls).await;
+        self.offer_notification_cleanup(&merged_pr_urls).await;
 
-        let performed_action = result?;
-
-        println!();
-        println!("{}", style("Done!").green().bold());
-
-        if self.cli.dry_run {
-            println!("Run without --dry-run to perform the selected action.");
-        } else if let Some(action) = performed_action {
-            match action {
-                Action::OpenUnreviewedInBrowser => {
-                    println!("Opened unreviewed PRs in your browser.");
-                }
-                Action::ApproveMerge => {
-                    println!("Finished processing selected PRs for approval and merge.");
-                }
-                Action::Close => {
-                    println!("Finished closing selected PRs.");
-                }
-                Action::Rebase => {
-                    println!("Dependabot will rebase each PR automatically.");
-                    println!("You can monitor the progress in the PRs.");
-                }
-                Action::Recreate => {
-                    println!("Dependabot will recreate each PR automatically.");
-                    println!("You can monitor the progress in the PRs.");
-                }
-            }
-        }
-
-        Ok(())
+        result
     }
 }
 

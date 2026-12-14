@@ -9,7 +9,7 @@ use serde::Deserialize;
 use super::async_merge::{AsyncMerge, AsyncMergeError, MergeOutcome, MergeStatus};
 use crate::error::AppError;
 
-pub(crate) const POLL_INTERVAL: Duration = Duration::from_secs(2);
+const POLL_INTERVAL: Duration = Duration::from_secs(2);
 const STATUS_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Debug, Display)]
@@ -78,10 +78,10 @@ pub(crate) async fn monitor_submitted_merges<'a, T: 'a>(
             }
             item = submissions.next(), if submissions_open => {
                 if let Some(item) = item {
-                    let target = WatchedMerge { index: next_index, item, inactive_polls: 0, last_message: String::new() };
+                    let target = WatchedMerge { index: next_index, item, inactive_polls: 0, last_message: String::new(), delay: Duration::ZERO };
                     outstanding.insert(next_index, item);
                     next_index += 1;
-                    polls.push(poll_target(target, &poll, &permits, false));
+                    polls.push(poll_target(target, &poll, &permits));
                 } else {
                     submissions_open = false;
                 }
@@ -112,11 +112,14 @@ pub(crate) async fn monitor_submitted_merges<'a, T: 'a>(
                     }
                     Ok(progress) => {
                         if progress.message() != target.last_message {
+                            target.delay = POLL_INTERVAL;
                             update(target.item, &progress);
                             target.last_message = progress.message().to_owned();
+                        } else if matches!(progress, MergeProgress::Waiting(_)) {
+                            target.delay = (target.delay * 2).min(Duration::from_secs(15));
                         }
 
-                        polls.push(poll_target(target, &poll, &permits, true));
+                        polls.push(poll_target(target, &poll, &permits));
                     }
                     Err(error) => {
                         let error = on_failure(target.item, error).await;
@@ -136,16 +139,16 @@ struct WatchedMerge<'a, T> {
     item: &'a T,
     inactive_polls: u8,
     last_message: String,
+    delay: Duration,
 }
 
 async fn poll_target<'a, T>(
     target: WatchedMerge<'a, T>,
     poll: &impl AsyncFn(&T) -> Result<MergeProgress, Report<AppError>>,
     permits: &tokio::sync::Semaphore,
-    delayed: bool,
 ) -> (WatchedMerge<'a, T>, Result<MergeProgress, Report<AppError>>) {
-    if delayed {
-        tokio::time::sleep(POLL_INTERVAL).await;
+    if !target.delay.is_zero() {
+        tokio::time::sleep(target.delay).await;
     }
 
     let progress = match permits.acquire().await {
@@ -552,6 +555,31 @@ mod tests {
             format!("{:?}", conflict.progress().expect_err("conflicting PR"))
                 .contains("merge conflicts")
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn limits_requests_for_an_unchanged_queue() {
+        let start = tokio::time::Instant::now();
+        let polls = Cell::new(0);
+        let results = monitor_merge_results(
+            &[&1],
+            async |_| {
+                polls.set(polls.get() + 1);
+                if start.elapsed() >= Duration::from_secs(60) {
+                    Ok(MergeProgress::Merged)
+                } else {
+                    Ok(MergeProgress::Waiting("Queued".to_owned()))
+                }
+            },
+            |_, _| {},
+            async |_, error| error,
+            pending(),
+        )
+        .await;
+
+        assert!(results.failures.is_empty());
+        assert_eq!(polls.get(), 8);
+        assert!(start.elapsed() <= Duration::from_secs(75));
     }
 
     #[tokio::test(start_paused = true)]

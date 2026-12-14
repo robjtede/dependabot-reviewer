@@ -10,7 +10,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 
 ### Other
 
-- *(deps)* update locked Rust dependencies
+- _(deps)_ update locked Rust dependencies
 
 ## [0.1.12](https://github.com/robjtede/dependabot-reviewer/compare/v0.1.11...v0.1.12) - 2026-11-02
 
@@ -28,13 +28,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 ### Other
 
 - clarify config file creation behavior
-- *(deps)* bump octocrab from 0.54.4 to 0.54.5
+- _(deps)_ bump octocrab from 0.54.4 to 0.54.5
 - Merge pull request #96 from robjtede/dependabot/cargo/toml-1.1.8spec-1.1.0
 - Merge pull request #97 from robjtede/dependabot/cargo/octocrab-0.54.4
 - Merge pull request #98 from robjtede/dependabot/cargo/impl-more-0.3.10
-- *(deps)* bump impl-more from 0.3.8 to 0.3.10
-- *(deps)* bump octocrab from 0.54.2 to 0.54.4
-- *(deps)* bump toml from 1.1.6+spec-1.1.0 to 1.1.8+spec-1.1.0
+- _(deps)_ bump impl-more from 0.3.8 to 0.3.10
+- _(deps)_ bump octocrab from 0.54.2 to 0.54.4
+- _(deps)_ bump toml from 1.1.6+spec-1.1.0 to 1.1.8+spec-1.1.0
 
 ## [0.1.11](https://github.com/robjtede/dependabot-reviewer/compare/v0.1.10...v0.1.11) - 2026-10-23
 

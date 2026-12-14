@@ -16,7 +16,7 @@ camino = "1"
 clap = { version = "4.5", features = ["derive"] }
 console = "0.16"
 derive_more = { version = "2", features = ["display"] }
-dialoguer = { version = "0.12", features = ["fuzzy-select"] }
+dialoguer = { version = "0.12", default-features = false }
 dirs = "6"
 error-stack = "0.8"
 futures-buffered = "0.2"

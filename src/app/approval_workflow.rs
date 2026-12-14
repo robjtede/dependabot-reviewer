@@ -1,5 +1,4 @@
 use error_stack::{Report, ResultExt as _};
-use octocrab::Octocrab;
 use serde::{Deserialize, Serialize};
 
 use crate::{error::AppError, github::CiStatus};
@@ -12,29 +11,23 @@ pub(crate) struct MergeQueueStatus {
     pub(crate) auto_merge_enabled: bool,
 }
 
-#[derive(Debug)]
+#[derive(Debug, PartialEq, Eq)]
 pub(crate) enum ApprovalMode {
+    Skip,
+    Watch,
+    Approve(MergeAction),
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum MergeAction {
     Direct,
-    AutoMerge,
-    MergeQueueEnqueue,
-    MergeQueueAutoMerge,
-    AlreadyQueued,
-    AlreadyAutoMergeEnabled,
-    SkipPendingWithoutQueue,
+    Enqueue,
+    EnableAutoMerge,
+    RefreshApproval,
 }
 
-pub(crate) struct ApprovalWorkflow {
-    octocrab: Octocrab,
-}
-
-impl ApprovalWorkflow {
-    pub(crate) fn new(octocrab: &Octocrab) -> Self {
-        Self {
-            octocrab: octocrab.clone(),
-        }
-    }
-
-    pub(crate) async fn inspect(
+impl super::App {
+    pub(super) async fn fetch_merge_queue_status(
         &self,
         owner: &str,
         repo: &str,
@@ -88,16 +81,6 @@ impl ApprovalWorkflow {
                 "Pull request missing in GraphQL response for PR #{pr_number}"
             ))?;
 
-        let _ = repository.merge_queue.as_ref().map(|node| node.id.as_str());
-        let _ = pull_request
-            .merge_queue_entry
-            .as_ref()
-            .map(|node| node.id.as_str());
-        let _ = pull_request
-            .auto_merge_request
-            .as_ref()
-            .map(|request| request.enabled_at.as_str());
-
         Ok(MergeQueueStatus {
             pull_request_id: pull_request.id,
             head_oid: pull_request.head_ref_oid,
@@ -106,36 +89,40 @@ impl ApprovalWorkflow {
             auto_merge_enabled: pull_request.auto_merge_request.is_some(),
         })
     }
+}
 
-    pub(crate) fn plan(
+impl MergeQueueStatus {
+    pub(super) fn plan(
+        &self,
         ci_status: CiStatus,
-        queue_status: &MergeQueueStatus,
         allow_auto_merge: bool,
         allow_non_passing_ci: bool,
     ) -> ApprovalMode {
-        if queue_status.auto_merge_enabled {
-            return ApprovalMode::AlreadyAutoMergeEnabled;
+        use ApprovalMode::{Approve, Skip, Watch};
+        use MergeAction::{Direct, EnableAutoMerge, Enqueue, RefreshApproval};
+
+        if ci_status.blocks_approval(allow_non_passing_ci) {
+            return Skip;
         }
 
-        if queue_status.uses_merge_queue {
-            if queue_status.already_queued {
-                return ApprovalMode::AlreadyQueued;
-            }
-
-            return match ci_status {
-                CiStatus::Passing | CiStatus::Unknown => ApprovalMode::MergeQueueEnqueue,
-                CiStatus::Pending | CiStatus::Failing if allow_non_passing_ci => {
-                    ApprovalMode::MergeQueueAutoMerge
-                }
-                CiStatus::Pending | CiStatus::Failing => ApprovalMode::SkipPendingWithoutQueue,
-            };
+        if self.already_queued || (self.uses_merge_queue && self.auto_merge_enabled) {
+            return Watch;
         }
 
+        if self.auto_merge_enabled {
+            return Approve(RefreshApproval);
+        }
+
+        let queued = self.uses_merge_queue;
         match ci_status {
-            CiStatus::Passing | CiStatus::Unknown => ApprovalMode::Direct,
-            CiStatus::Pending | CiStatus::Failing if allow_non_passing_ci => ApprovalMode::Direct,
-            CiStatus::Pending if allow_auto_merge => ApprovalMode::AutoMerge,
-            CiStatus::Pending | CiStatus::Failing => ApprovalMode::SkipPendingWithoutQueue,
+            CiStatus::Passing | CiStatus::NoChecks => {
+                Approve(if queued { Enqueue } else { Direct })
+            }
+            CiStatus::Pending | CiStatus::Failing if allow_non_passing_ci => {
+                Approve(if queued { EnableAutoMerge } else { Direct })
+            }
+            CiStatus::Pending if !queued && allow_auto_merge => Approve(EnableAutoMerge),
+            CiStatus::Pending | CiStatus::Failing | CiStatus::Unavailable => Skip,
         }
     }
 }
@@ -163,7 +150,7 @@ struct InspectionData {
 #[derive(Deserialize)]
 struct InspectionRepository {
     #[serde(rename = "mergeQueue")]
-    merge_queue: Option<InspectionNode>,
+    merge_queue: Option<serde::de::IgnoredAny>,
     #[serde(rename = "pullRequest")]
     pull_request: Option<InspectionPullRequest>,
 }
@@ -174,20 +161,9 @@ struct InspectionPullRequest {
     #[serde(rename = "headRefOid")]
     head_ref_oid: String,
     #[serde(rename = "mergeQueueEntry")]
-    merge_queue_entry: Option<InspectionNode>,
+    merge_queue_entry: Option<serde::de::IgnoredAny>,
     #[serde(rename = "autoMergeRequest")]
-    auto_merge_request: Option<InspectionAutoMergeRequest>,
-}
-
-#[derive(Deserialize)]
-struct InspectionNode {
-    id: String,
-}
-
-#[derive(Deserialize)]
-struct InspectionAutoMergeRequest {
-    #[serde(rename = "enabledAt")]
-    enabled_at: String,
+    auto_merge_request: Option<serde::de::IgnoredAny>,
 }
 
 #[cfg(test)]
@@ -205,26 +181,45 @@ mod tests {
     }
 
     #[test]
+    fn unavailable_ci_always_blocks_approval_even_with_the_override() {
+        for queued in [false, true] {
+            let status = queue_status(queued);
+            assert_eq!(
+                status.plan(CiStatus::Unavailable, true, true),
+                ApprovalMode::Skip
+            );
+            assert_eq!(
+                status.plan(CiStatus::Failing, true, false),
+                ApprovalMode::Skip
+            );
+            assert!(matches!(
+                status.plan(CiStatus::Failing, true, true),
+                ApprovalMode::Approve(_)
+            ));
+        }
+    }
+
+    #[test]
     fn queues_passing_ci_when_a_merge_queue_exists() {
         assert!(matches!(
-            ApprovalWorkflow::plan(CiStatus::Passing, &queue_status(true), false, false),
-            ApprovalMode::MergeQueueEnqueue
+            queue_status(true).plan(CiStatus::Passing, false, false),
+            ApprovalMode::Approve(MergeAction::Enqueue)
         ));
     }
 
     #[test]
     fn enables_auto_merge_for_pending_ci_without_a_queue() {
         assert!(matches!(
-            ApprovalWorkflow::plan(CiStatus::Pending, &queue_status(false), true, false),
-            ApprovalMode::AutoMerge
+            queue_status(false).plan(CiStatus::Pending, true, false),
+            ApprovalMode::Approve(MergeAction::EnableAutoMerge)
         ));
     }
 
     #[test]
-    fn preserves_unknown_ci_as_mergeable() {
+    fn allows_repositories_with_no_checks() {
         assert!(matches!(
-            ApprovalWorkflow::plan(CiStatus::Unknown, &queue_status(false), false, false),
-            ApprovalMode::Direct
+            queue_status(false).plan(CiStatus::NoChecks, false, false),
+            ApprovalMode::Approve(MergeAction::Direct)
         ));
     }
 }

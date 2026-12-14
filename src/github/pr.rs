@@ -1,4 +1,18 @@
+use semver::Version;
+
 use crate::github::CiStatus;
+
+/// Dependabot also uses short versions such as `v4` and `0.17`.
+pub(crate) fn version(raw: &str) -> Option<Version> {
+    let raw = raw.trim().trim_start_matches('v');
+    let suffix = match raw.matches('.').count() {
+        0 => ".0.0",
+        1 => ".0",
+        _ => return Version::parse(raw).ok(),
+    };
+
+    Version::parse(&format!("{raw}{suffix}")).ok()
+}
 
 #[derive(Debug, Clone)]
 pub struct DepUpdate {
@@ -14,6 +28,7 @@ pub struct PrInfo {
     pub title: String,
     pub url: String,
     pub api_url: String,
+    pub head_sha: String,
     pub base_ref_name: String,
     pub ci_status: CiStatus,
     pub dep_update: Option<DepUpdate>,
@@ -46,7 +61,7 @@ pub fn parse_dep_update(title: &str, head_ref: &str) -> Option<DepUpdate> {
         return None;
     }
 
-    let dep_type = infer_dep_type(head_ref).to_string();
+    let dep_type = infer_dep_type(head_ref)?.to_owned();
 
     Some(DepUpdate {
         dep_type,
@@ -56,19 +71,14 @@ pub fn parse_dep_update(title: &str, head_ref: &str) -> Option<DepUpdate> {
     })
 }
 
-fn infer_dep_type(head_ref: &str) -> &str {
-    // Dependabot branches usually look like:
-    // dependabot/<ecosystem>/<dependency>-<version>
-    let ecosystem = head_ref
-        .strip_prefix("dependabot/")
-        .and_then(|rest| rest.split('/').next())
-        .unwrap_or_default();
+fn infer_dep_type(head_ref: &str) -> Option<&str> {
+    let (ecosystem, _) = head_ref.strip_prefix("dependabot/")?.split_once('/')?;
 
     match ecosystem {
-        "cargo" => "cargo",
-        "github_actions" => "actions",
-        "npm_and_yarn" | "npm" | "yarn" | "pnpm" => "npm",
-        _ => "unknown",
+        "" => None,
+        "github_actions" => Some("actions"),
+        "npm_and_yarn" | "yarn" | "pnpm" => Some("npm"),
+        _ => Some(ecosystem),
     }
 }
 
@@ -83,6 +93,18 @@ fn strip_dependabot_location_suffix<'a>(to_version: &'a str, to_version_lower: &
 #[cfg(test)]
 mod tests {
     use super::parse_dep_update;
+
+    #[test]
+    fn separates_ecosystems_and_leaves_unidentified_updates_for_manual_review() {
+        let title = "Bump foo from 1 to 2";
+        for ecosystem in ["pip", "bundler", "gomod"] {
+            let update = parse_dep_update(title, &format!("dependabot/{ecosystem}/foo-2"))
+                .expect("dependency update");
+            assert_eq!(update.dep_type, ecosystem);
+        }
+
+        assert!(parse_dep_update(title, "other-branch").is_none());
+    }
 
     #[test]
     fn parses_standard_cargo_title() {

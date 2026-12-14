@@ -1,6 +1,6 @@
 # dependabot-reviewer
 
-`dependabot-reviewer` reviews Dependabot pull requests across GitHub repositories. It can open unreviewed pull requests, approve and merge updates, close updates, or ask Dependabot to rebase or recreate them.
+Review a dependency update once across GitHub repositories. Choose which repositories to include, open the unreviewed changes, then approve and merge from the same list.
 
 ## Install
 
@@ -18,71 +18,40 @@ cargo install dependabot-reviewer
 
 ## First run
 
-Authenticate with GitHub CLI:
+Authenticate with GitHub CLI and preview one repository.
 
 ```sh
 gh auth login
+dependabot-reviewer --use-gh-auth-token --repo owner/repository --action approve-merge --dry-run
 ```
 
-Review an organization for this run:
+For an interactive review, run `dependabot-reviewer --org owner`. Repeat `--org` to include more organizations. Press Space to select repositories and Enter to continue. You can also set `GITHUB_TOKEN`.
 
-```sh
-dependabot-reviewer --org owner
-```
+## Review updates
 
-Or review one repository without saving any configuration:
+1. **Open Unreviewed in Browser** opens one PR per dependency, ecosystem and target version. If several PRs update the same package to the same version, the one with the oldest starting version opens. PRs without a recognizable update open separately.
+2. **Approve + Merge** acts on the selected PRs, including previously reviewed updates. The tool checks the listed commit before approval and uses that commit for the merge request. If you open tabs at the approval prompt, the tool waits for you to finish reading. If the commit changed, refresh and review it again.
+3. **Refresh PR State** reloads the list. After a rebase, use it to check the new commit and CI results.
 
-```sh
-dependabot-reviewer --repo owner/repository
-```
+The review history remembers the highest approved version of each dependency in each ecosystem. This controls which tabs open. It does not authorize a merge.
 
-Save an organization as the default for later runs:
+### CI and merge queues
 
-```sh
-dependabot-reviewer --org owner --save-default-orgs
-```
+The default action skips failing CI. Pending PRs can use auto-merge where available. The separate override (`--allow-non-passing-ci`) lets you try pending or failing PRs after manual review. Repositories with no checks are eligible. If GitHub cannot return the check results, approval is blocked even with the override.
 
-Then run `dependabot-reviewer` without `--org`. In non-interactive environments, set `GITHUB_TOKEN` or use `--use-gh-auth-token`.
+The tool watches queued PRs and reports the merge result. Press Ctrl+C to stop waiting and skip outstanding submissions. GitHub can still process submitted requests. If a direct merge cannot be confirmed, check the PR before trying again.
 
-Edit the configuration file with your preferred editor:
+Interactive runs offer to mark notifications as done only for confirmed merges. The default is **No**. Dry runs and non-interactive runs leave notifications alone.
 
-```sh
-EDITOR="code --wait" dependabot-reviewer --edit-config
-```
+### Other actions
 
-With `EDITOR` set, this creates `state.toml` in the application's config directory if needed, opens it in the editor, then exits. GitHub authentication is not required. `EDITOR` can include arguments and quoted paths.
+**Rebase** lets you select all PRs, failing PRs, repositories or individual PRs. **Recreate** asks Dependabot to rebuild the PRs. Use `--confirm` to approve each comment. **Close** closes the selected PRs. Preview any action with `--dry-run`. See `--help` for the command-line options.
 
-If `EDITOR` is not set, the command prints a message and the configuration file path, then exits without creating the file.
+## Settings
 
-## Use
+Save the default organizations with `dependabot-reviewer --org owner --save-default-orgs`. Run `dependabot-reviewer` to use them.
 
-Select an action interactively for the Dependabot pull requests in an organization:
-
-```sh
-dependabot-reviewer --org owner
-```
-
-Use `--dry-run` to show the selected action without changing pull requests:
-
-```sh
-dependabot-reviewer --org owner --repo owner/repository --action approve-merge --dry-run
-```
-
-Use `--action close` to close selected pull requests. Add `--dry-run` to preview the action first.
-
-Select **Rebase** to choose **Rebase All**, **Rebase Some Repos**, or **Rebase Some PRs**. Use Space to select repositories or pull requests, then press Enter to confirm. Pull requests appear as `repo: title`. After the rebase requests are sent, the tool returns to the PR list. Select **Refresh PR State** to check CI until it completes. Use `--action rebase` to request rebases for all PRs in the selected repositories and exit.
-
-After processing, interactive runs offer to remove GitHub notifications for the PRs in the processed batch by marking them as done. The default answer is **No**. If you accept, the tool attempts to remove all matching notifications, including read notifications. Cleanup failures are reported and do not change the PR action result. Dry runs and non-interactive runs do not remove notifications.
-
-GitHub Actions updates use the normal approval and merge checks, including when the target branch contains `.github/workflows/actions.lock`. Dependabot updates the workflow and its lockfile entries in the same pull request.
-
-The merge results screen polls GitHub until each pull request merges or fails. It shows when a pull request is merging, waiting for CI, in the merge queue (with its position and queue check status), or blocked by merge requirements. Queued pull requests and pull requests with auto-merge enabled stay on the screen until GitHub confirms the merge.
-
-Press Ctrl+C to stop waiting at any time. This does not cancel requests already sent to GitHub, remove pull requests from the merge queue, or disable auto-merge. Any pull requests that have not yet been submitted are skipped. The tool retries temporary status fetch failures. If a direct merge result cannot be confirmed, it skips the remaining submissions. Check the pull request status before trying again.
-
-As failures arrive, interactive runs offer to post `@dependabot rebase` for pull requests that still have merge conflicts. Non-interactive runs print instructions instead. A rebase request does not merge the pull request; run the tool again after Dependabot updates it and CI completes. The command exits with an error if any merge failed or any pull request was skipped because a merge result was not confirmed. Stopping the wait with Ctrl+C is not a merge failure.
-
-Run `dependabot-reviewer --help` to see all options.
+`dependabot-reviewer --edit-config` opens `state.toml` with `$EDITOR` and creates it if needed. If `EDITOR` is unset, the command prints the path without creating the file. No GitHub login is needed.
 
 ## License
 

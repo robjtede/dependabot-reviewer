@@ -1,15 +1,14 @@
-use console::style;
 use error_stack::{Report, ResultExt as _};
 use octocrab::{models::pulls::ReviewAction, params::pulls::MergeMethod};
 use serde::{Deserialize, Serialize};
 
 use super::{
     status_rows::{update_merge_status, PrStatusRows},
-    App, MergeInfo,
+    App, ReviewItem,
 };
 use crate::{
     app::{
-        approval_workflow::{ApprovalMode, ApprovalWorkflow, MergeQueueStatus},
+        approval_workflow::{ApprovalMode, MergeAction, MergeQueueStatus},
         async_merge::{AsyncMerge, AsyncMergeError, MergeOperation, MergeOutcome},
         merge_results::wait_for_async_merge,
     },
@@ -18,8 +17,9 @@ use crate::{
 
 #[derive(Debug)]
 pub(super) enum ApprovalOutcome {
-    Completed,
-    WatchForMerge,
+    Merged,
+    ApprovedAndWaiting,
+    AlreadySubmitted,
     Skipped,
 }
 
@@ -64,312 +64,107 @@ struct EnablePullRequestAutoMergePayload {
 }
 
 impl App {
+    pub(super) async fn approval_plan(
+        &self,
+        item: &ReviewItem,
+        allow_auto_merge: bool,
+        allow_non_passing_ci: bool,
+    ) -> Result<(ApprovalMode, MergeQueueStatus), Report<AppError>> {
+        let pr = &item.pr;
+        let status = self
+            .fetch_merge_queue_status(&item.owner, &item.repo_name, pr.number, &pr.base_ref_name)
+            .await?;
+        if status.head_oid != pr.head_sha {
+            return Err(Report::new(AppError::ApproveMerge).attach(format!(
+                "PR #{} changed since it was listed. Refresh and review the new commit.",
+                pr.number
+            )));
+        }
+
+        let mode = status.plan(pr.ci_status, allow_auto_merge, allow_non_passing_ci);
+        Ok((mode, status))
+    }
+
     pub(super) async fn approve_and_merge(
         &self,
-        info: &MergeInfo,
-        context: (MergeMethod, bool),
+        item: &ReviewItem,
+        (method, allow_auto_merge): (MergeMethod, bool),
         allow_non_passing_ci: bool,
         statuses: Option<&PrStatusRows>,
     ) -> Result<ApprovalOutcome, Report<AppError>> {
-        let mut watch_for_merge = false;
-        if let Some(statuses) = statuses {
-            statuses.update(&info.repo, info.pr_number, "Inspecting merge strategy");
-        }
-        let (merge_method, allow_auto_merge) = context;
-        let queue_status = self
-            .fetch_merge_queue_status(
-                &info.owner,
-                &info.repo_name,
-                info.pr_number,
-                &info.base_ref_name,
-            )
-            .await
-            .change_context(AppError::ApproveMerge)
-            .attach(format!(
-                "Failed to inspect merge strategy for PR #{}",
-                info.pr_number
-            ))?;
+        let pr = &item.pr;
+        let number = pr.number;
+        let update = |message: &str| {
+            update_merge_status(statuses, &item.owner, &item.repo_name, number, message)
+        };
 
-        let merge_mode = ApprovalWorkflow::plan(
-            info.ci_status,
-            &queue_status,
-            allow_auto_merge,
-            allow_non_passing_ci,
-        );
+        update("Checking merge requirements");
+        let (mode, status) = self
+            .approval_plan(item, allow_auto_merge, allow_non_passing_ci)
+            .await?;
+        self.debug(&format!("PR #{number} merge plan: {mode:?}"));
 
-        if !(matches!(merge_mode, ApprovalMode::AlreadyQueued)
-            || matches!(merge_mode, ApprovalMode::AlreadyAutoMergeEnabled)
-                && queue_status.uses_merge_queue)
-        {
-            if let Some(statuses) = statuses {
-                statuses.update(&info.repo, info.pr_number, "Approving pull request");
-            }
-            self.approve_pull_request(&info.owner, &info.repo_name, info.pr_number)
-                .await?;
-        }
-
-        match merge_mode {
-            ApprovalMode::Direct => {
-                self.debug(&format!("PR #{} merge queue: not used", info.pr_number));
-                if let Some(statuses) = statuses {
-                    statuses.update(&info.repo, info.pr_number, "Merging");
-                }
-                self.direct_merge_pull_request(
-                    &info.owner,
-                    &info.repo_name,
-                    info.pr_number,
-                    merge_method,
-                    statuses,
-                )
-                .await?;
-                if let Some(statuses) = statuses {
-                    statuses.finish_success(&info.repo, info.pr_number, "Approved and merged");
+        let action = match mode {
+            ApprovalMode::Skip => {
+                let reason = format!("CI {}", pr.ci_status);
+                if let Some(rows) = statuses {
+                    rows.finish_skipped(&item.repo, number, &reason);
                 } else {
-                    println!(
-                        "  {} Approved and merged PR #{}{}",
-                        style("✓").green(),
-                        info.pr_number,
-                        style(format!(" ({})", info.repo)).dim()
-                    );
-                }
-            }
-            ApprovalMode::AutoMerge => {
-                watch_for_merge = true;
-                self.debug(&format!(
-                    "PR #{} merge queue: not used (enable regular auto-merge)",
-                    info.pr_number
-                ));
-                self.enable_auto_merge_for_pull_request(
-                    &queue_status.pull_request_id,
-                    &queue_status.head_oid,
-                    merge_method,
-                )
-                .await?;
-                if let Some(statuses) = statuses {
-                    statuses.update(
-                        &info.repo,
-                        info.pr_number,
-                        "Waiting for CI to pass (auto-merge enabled)",
-                    );
-                } else {
-                    println!(
-                        "  {} Approved PR #{} and enabled auto-merge{}",
-                        style("✓").green(),
-                        info.pr_number,
-                        style(format!(" ({})", info.repo)).dim()
-                    );
-                }
-            }
-            ApprovalMode::MergeQueueEnqueue => {
-                self.debug(&format!(
-                    "PR #{} merge queue: used (enqueue)",
-                    info.pr_number
-                ));
-                match self
-                    .enqueue_pull_request(
-                        &info.owner,
-                        &info.repo_name,
-                        info.pr_number,
-                        &queue_status.head_oid,
-                        statuses,
-                    )
-                    .await?
-                {
-                    EnqueuePullRequestOutcome::Queued => {
-                        watch_for_merge = true;
-                        if let Some(statuses) = statuses {
-                            statuses.update(&info.repo, info.pr_number, "In merge queue");
-                        } else {
-                            println!(
-                                "  {} Approved PR #{} and added it to the merge queue{}",
-                                style("✓").green(),
-                                info.pr_number,
-                                style(format!(" ({})", info.repo)).dim()
-                            );
-                        }
-                    }
-                    EnqueuePullRequestOutcome::Merged => {
-                        if let Some(statuses) = statuses {
-                            statuses.finish_success(&info.repo, info.pr_number, "Already merged");
-                        } else {
-                            println!(
-                                "  {} PR #{} is already merged{}",
-                                style("✓").green(),
-                                info.pr_number,
-                                style(format!(" ({})", info.repo)).dim()
-                            );
-                        }
-                    }
-                    EnqueuePullRequestOutcome::AwaitingRequiredChecks => {
-                        watch_for_merge = true;
-                        self.debug(&format!(
-                            "PR #{} cannot enter the merge queue yet; enabling auto-merge",
-                            info.pr_number
-                        ));
-                        self.enable_auto_merge_for_pull_request(
-                            &queue_status.pull_request_id,
-                            &queue_status.head_oid,
-                            merge_method,
-                        )
-                        .await?;
-                        if let Some(statuses) = statuses {
-                            statuses.update(
-                                &info.repo,
-                                info.pr_number,
-                                "Waiting for CI to pass before joining merge queue",
-                            );
-                        } else {
-                            println!(
-                                "  {} Approved PR #{} and enabled auto-merge while required checks complete{}",
-                                style("✓").green(),
-                                info.pr_number,
-                                style(format!(" ({})", info.repo)).dim()
-                            );
-                        }
-                    }
-                }
-            }
-            ApprovalMode::MergeQueueAutoMerge => {
-                watch_for_merge = true;
-                self.debug(&format!(
-                    "PR #{} merge queue: used (auto-merge until queueable)",
-                    info.pr_number
-                ));
-                self.enable_auto_merge_for_pull_request(
-                    &queue_status.pull_request_id,
-                    &queue_status.head_oid,
-                    merge_method,
-                )
-                .await?;
-                if let Some(statuses) = statuses {
-                    statuses.update(
-                        &info.repo,
-                        info.pr_number,
-                        "Waiting for CI to pass before joining merge queue",
-                    );
-                } else {
-                    println!(
-                        "  {} Approved PR #{} and enabled auto-merge for the merge queue{}",
-                        style("✓").green(),
-                        info.pr_number,
-                        style(format!(" ({})", info.repo)).dim()
-                    );
-                }
-            }
-            ApprovalMode::AlreadyQueued => {
-                watch_for_merge = true;
-                self.debug(&format!(
-                    "PR #{} merge queue: already queued",
-                    info.pr_number
-                ));
-                if let Some(statuses) = statuses {
-                    statuses.update(&info.repo, info.pr_number, "In merge queue");
-                } else {
-                    println!(
-                        "  {} Approved PR #{} (already in merge queue){}",
-                        style("✓").green(),
-                        info.pr_number,
-                        style(format!(" ({})", info.repo)).dim()
-                    );
-                }
-            }
-            ApprovalMode::AlreadyAutoMergeEnabled => {
-                watch_for_merge = true;
-                if queue_status.uses_merge_queue {
-                    self.debug(&format!(
-                        "PR #{} auto-merge: already enabled for merge queue",
-                        info.pr_number
-                    ));
-                    if let Some(statuses) = statuses {
-                        statuses.update(
-                            &info.repo,
-                            info.pr_number,
-                            "Waiting for merge (auto-merge enabled)",
-                        );
-                    } else {
-                        println!(
-                            "  {} Approved PR #{} (auto-merge already enabled){}",
-                            style("✓").green(),
-                            info.pr_number,
-                            style(format!(" ({})", info.repo)).dim()
-                        );
-                    }
-                } else {
-                    self.debug(&format!(
-                        "PR #{} auto-merge: already enabled (approval refreshed)",
-                        info.pr_number
-                    ));
-                    if let Some(statuses) = statuses {
-                        statuses.update(
-                            &info.repo,
-                            info.pr_number,
-                            "Waiting for merge (auto-merge enabled)",
-                        );
-                    } else {
-                        println!(
-                            "  {} Approved PR #{} (auto-merge already enabled; approval refreshed){}",
-                            style("✓").green(),
-                            info.pr_number,
-                            style(format!(" ({})", info.repo)).dim()
-                        );
-                    }
-                }
-            }
-            ApprovalMode::SkipPendingWithoutQueue => {
-                self.debug(&format!("PR #{} merge queue: not used", info.pr_number));
-                if let Some(statuses) = statuses {
-                    statuses.finish_skipped(
-                        &info.repo,
-                        info.pr_number,
-                        &format!("Skipped: CI {}, no merge queue", info.ci_status),
-                    );
-                } else {
-                    println!(
-                        "  {} Skipping PR #{} (CI {}, no merge queue){}",
-                        style("⊘").yellow(),
-                        info.pr_number,
-                        info.ci_status,
-                        style(format!(" ({})", info.repo)).dim()
-                    );
+                    update(&format!("Skipped ({reason})"));
                 }
                 return Ok(ApprovalOutcome::Skipped);
             }
+            ApprovalMode::Watch => {
+                update("Already submitted. Waiting for merge");
+                return Ok(ApprovalOutcome::AlreadySubmitted);
+            }
+            ApprovalMode::Approve(action) => action,
+        };
+
+        update("Approving pull request");
+        self.approve_pull_request(item).await?;
+
+        let enable_auto_merge = || {
+            self.enable_auto_merge_for_pull_request(&status.pull_request_id, &pr.head_sha, method)
+        };
+
+        let outcome = match action {
+            MergeAction::Direct => {
+                self.direct_merge_pull_request(item, method, statuses)
+                    .await?;
+                ApprovalOutcome::Merged
+            }
+            MergeAction::Enqueue => match self.enqueue_pull_request(item, statuses).await? {
+                EnqueuePullRequestOutcome::Merged => ApprovalOutcome::Merged,
+                EnqueuePullRequestOutcome::Queued => ApprovalOutcome::ApprovedAndWaiting,
+                EnqueuePullRequestOutcome::AwaitingRequiredChecks => {
+                    enable_auto_merge().await?;
+                    ApprovalOutcome::ApprovedAndWaiting
+                }
+            },
+            MergeAction::EnableAutoMerge => {
+                enable_auto_merge().await?;
+                ApprovalOutcome::ApprovedAndWaiting
+            }
+            MergeAction::RefreshApproval => ApprovalOutcome::ApprovedAndWaiting,
+        };
+
+        if matches!(outcome, ApprovalOutcome::Merged) {
+            if let Some(rows) = statuses {
+                rows.finish_success(&item.repo, number, "Approved and merged");
+            } else {
+                update("Approved and merged");
+            }
+        } else {
+            update("Approved. Waiting for merge");
         }
 
-        Ok(if watch_for_merge {
-            ApprovalOutcome::WatchForMerge
-        } else {
-            ApprovalOutcome::Completed
-        })
+        Ok(outcome)
     }
 
-    pub(super) async fn fetch_merge_queue_status(
-        &self,
-        owner: &str,
-        repo: &str,
-        pr_number: u64,
-        base_ref_name: &str,
-    ) -> Result<MergeQueueStatus, Report<AppError>> {
-        ApprovalWorkflow::new(&self.octocrab)
-            .inspect(owner, repo, pr_number, base_ref_name)
-            .await
-    }
-
-    async fn approve_pull_request(
-        &self,
-        owner: &str,
-        repo_name: &str,
-        pr_number: u64,
-    ) -> Result<(), Report<AppError>> {
-        let pulls = self.octocrab.pulls(owner, repo_name);
-        let pr_data = pulls
-            .get(pr_number)
-            .await
-            .change_context(AppError::ApproveMerge)
-            .attach(format!("Failed to get PR #{}", pr_number))?;
-        let head_sha = pr_data.head.sha;
-
-        self.debug(&format!("Approving PR #{}", pr_number));
+    async fn approve_pull_request(&self, item: &ReviewItem) -> Result<(), Report<AppError>> {
+        let pulls = self.octocrab.pulls(&item.owner, &item.repo_name);
+        let pr_number = item.pr.number;
 
         #[expect(
             deprecated,
@@ -379,7 +174,12 @@ impl App {
 
         pr_handle
             .reviews()
-            .create_review(head_sha, "", ReviewAction::Approve, Vec::new())
+            .create_review(
+                item.pr.head_sha.clone(),
+                "",
+                ReviewAction::Approve,
+                Vec::new(),
+            )
             .await
             .change_context(AppError::ApproveMerge)
             .attach(format!("Failed to approve PR #{}", pr_number))?;
@@ -387,39 +187,44 @@ impl App {
         Ok(())
     }
 
-    async fn direct_merge_pull_request(
+    async fn submit_merge(
         &self,
-        owner: &str,
-        repo_name: &str,
-        pr_number: u64,
-        merge_method: MergeMethod,
+        item: &ReviewItem,
+        operation: MergeOperation,
         statuses: Option<&PrStatusRows>,
-    ) -> Result<(), Report<AppError>> {
-        let pr_data = self
-            .octocrab
-            .pulls(owner, repo_name)
-            .get(pr_number)
-            .await
-            .change_context(AppError::ApproveMerge)
-            .attach(format!("Failed to get PR #{pr_number}"))?;
+    ) -> Result<MergeOutcome, Report<AppError>> {
+        let pr = &item.pr;
         let status = AsyncMerge::new(&self.octocrab)
             .start(
-                owner,
-                repo_name,
-                pr_number,
-                &pr_data.head.sha,
-                MergeOperation::Direct(merge_method),
+                &item.owner,
+                &item.repo_name,
+                pr.number,
+                &pr.head_sha,
+                operation,
             )
             .await?;
-        let outcome = wait_for_async_merge(
+
+        wait_for_async_merge(
             &self.octocrab,
             status,
-            |message| update_merge_status(statuses, owner, repo_name, pr_number, message),
+            |message| {
+                update_merge_status(statuses, &item.owner, &item.repo_name, pr.number, message)
+            },
             tokio::signal::ctrl_c(),
         )
-        .await?;
+        .await
+    }
 
-        match outcome {
+    async fn direct_merge_pull_request(
+        &self,
+        item: &ReviewItem,
+        method: MergeMethod,
+        statuses: Option<&PrStatusRows>,
+    ) -> Result<(), Report<AppError>> {
+        match self
+            .submit_merge(item, MergeOperation::Direct(method), statuses)
+            .await?
+        {
             MergeOutcome::Merged => Ok(()),
             MergeOutcome::Enqueued => Err(Report::new(AppError::ApproveMerge)
                 .attach("Pull request is in the merge queue; direct merge is not complete")),
@@ -428,44 +233,21 @@ impl App {
 
     async fn enqueue_pull_request(
         &self,
-        owner: &str,
-        repo_name: &str,
-        pr_number: u64,
-        expected_head_oid: &str,
+        item: &ReviewItem,
         statuses: Option<&PrStatusRows>,
     ) -> Result<EnqueuePullRequestOutcome, Report<AppError>> {
-        let result = async {
-            let status = AsyncMerge::new(&self.octocrab)
-                .start(
-                    owner,
-                    repo_name,
-                    pr_number,
-                    expected_head_oid,
-                    MergeOperation::Queue,
-                )
-                .await?;
-
-            wait_for_async_merge(
-                &self.octocrab,
-                status,
-                |message| update_merge_status(statuses, owner, repo_name, pr_number, message),
-                tokio::signal::ctrl_c(),
-            )
+        match self
+            .submit_merge(item, MergeOperation::Queue, statuses)
             .await
-        }
-        .await;
-
-        match result {
+        {
             Ok(MergeOutcome::Enqueued) => Ok(EnqueuePullRequestOutcome::Queued),
             Ok(MergeOutcome::Merged) => Ok(EnqueuePullRequestOutcome::Merged),
-            Err(error)
-                if error.downcast_ref::<AsyncMergeError>().is_some_and(|error| {
-                    matches!(error, AsyncMergeError::Failed { message } if messages_are_awaiting_required_checks([message.as_str()]))
-                }) =>
-            {
-                Ok(EnqueuePullRequestOutcome::AwaitingRequiredChecks)
-            }
-            Err(error) => Err(error.attach("Failed to enqueue pull request")),
+            Err(error) => match error.downcast_ref::<AsyncMergeError>() {
+                Some(AsyncMergeError::Failed { message }) if awaiting_required_checks(message) => {
+                    Ok(EnqueuePullRequestOutcome::AwaitingRequiredChecks)
+                }
+                _ => Err(error.attach("Failed to enqueue pull request")),
+            },
         }
     }
 
@@ -517,16 +299,8 @@ impl App {
     }
 }
 
-fn messages_are_awaiting_required_checks<'a>(messages: impl IntoIterator<Item = &'a str>) -> bool {
-    let mut messages = messages.into_iter();
-    let Some(first) = messages.next() else {
-        return false;
-    };
-
-    let is_expected_checks_error =
-        |message: &str| message.contains("required status check") && message.contains(" expected");
-
-    is_expected_checks_error(first) && messages.all(is_expected_checks_error)
+fn awaiting_required_checks(message: &str) -> bool {
+    message.contains("required status check") && message.contains(" expected")
 }
 
 pub(super) fn preferred_merge_method(

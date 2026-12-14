@@ -19,7 +19,7 @@ fn queue_snapshot(uses_queue: bool, queued: bool) -> String {
     };
 
     format!(
-        r#"{{"data":{{"repository":{{"mergeQueue":{queue},"pullRequest":{{"id":"pull-request-id","headRefOid":"inspected-head","mergeQueueEntry":{entry},"autoMergeRequest":null}}}}}}}}"#
+        r#"{{"data":{{"repository":{{"mergeQueue":{queue},"pullRequest":{{"id":"pull-request-id","headRefOid":"head","mergeQueueEntry":{entry},"autoMergeRequest":null}}}}}}}}"#
     )
 }
 
@@ -28,15 +28,133 @@ fn approval_review() -> String {
 }
 
 #[tokio::test]
-async fn approval_completes_direct_merge_with_the_head_fetched_after_approval() {
+async fn a_batch_distinguishes_approved_skipped_and_already_queued_updates() {
+    use crate::{
+        app::state::ReviewState,
+        github::{parse_dep_update, CiStatus},
+    };
+    let repo = r#"{"id":1,"name":"repo","url":"https://api.github.com/repos/example/repo","allow_merge_commit":true}"#;
+    let merged = r#"{"data":{"repository":{"pullRequest":{"state":"MERGED","mergeable":"MERGEABLE","mergeStateStatus":"CLEAN","mergeQueueEntry":null,"autoMergeRequest":null,"commits":{"nodes":[]}}}}}"#;
     let (octocrab, server) = rebase_test_client(vec![
+        (200, repo.to_owned()),
         (200, queue_snapshot(false, false)),
-        (200, conflicted_pr("true", "open")),
         (200, approval_review()),
         (
             200,
-            conflicted_pr("true", "open").replace(r#""sha":"head""#, r#""sha":"fresh-head""#),
+            r#"{"status":"merged","details":{"sha":"merge"}}"#.to_owned(),
         ),
+        (200, queue_snapshot(false, false)),
+        (200, queue_snapshot(true, true)),
+        (200, merged.to_owned()),
+    ])
+    .await;
+    let app = merge_test_app(octocrab);
+    let dir = tempfile::tempdir().expect("temporary review state");
+    let path = camino::Utf8Path::from_path(dir.path())
+        .expect("path")
+        .join("state.toml");
+    let items = [
+        (12, "foo", CiStatus::Passing),
+        (11, "bar", CiStatus::Pending),
+        (10, "baz", CiStatus::Pending),
+    ]
+    .map(|(number, name, ci)| {
+        let title = format!("Bump {name} from 1 to 2");
+        let mut item = review_item(number, &title, ci);
+        item.pr.dep_update = parse_dep_update(&title, "dependabot/cargo/pkg");
+        item
+    });
+
+    let mut urls = std::collections::HashSet::new();
+    app.approve_batch(&items, false, &mut ReviewState::default(), &path, &mut urls)
+        .await
+        .expect("batch");
+    let requests = server.await.expect("server");
+    assert_eq!(
+        requests
+            .iter()
+            .filter(|request| request.contains("/reviews "))
+            .count(),
+        1
+    );
+
+    let saved = ReviewState::load_from_path(&path).expect("saved approvals");
+    assert_eq!(saved.highest_approved_for("cargo", "foo"), Some("2"));
+    assert_eq!(saved.highest_approved_for("cargo", "bar"), None);
+    assert_eq!(saved.highest_approved_for("cargo", "baz"), None);
+    assert_eq!(
+        urls,
+        [12, 10]
+            .map(|number| format!("https://api.github.com/repos/example/repo/pulls/{number}"))
+            .into_iter()
+            .collect()
+    );
+}
+
+#[tokio::test]
+async fn ci_requires_all_pages_and_accepts_an_empty_result() {
+    use crate::github::CiStatus;
+    let empty = r#"{"total_count":0,"check_runs":[],"sha":"head","statuses":[],"state":"pending"}"#;
+    let (octocrab, server) = rebase_test_client(vec![(200, empty.to_owned()); 2]).await;
+    let app = merge_test_app(octocrab);
+    assert_eq!(
+        app.fetch_ci_status("example", "repo", "head").await,
+        CiStatus::NoChecks
+    );
+    server.await.expect("server");
+
+    let successes = [r#"{"conclusion":"success"}"#; 100].join(",");
+    let first = format!(
+        r#"{{"total_count":101,"check_runs":[{successes}],"sha":"head","statuses":[],"state":"success"}}"#
+    );
+    let last = r#"{"total_count":101,"check_runs":[{"conclusion":"failure"}]}"#;
+    let (octocrab, server) = rebase_test_client(vec![
+        (200, first.clone()),
+        (200, first),
+        (200, last.to_owned()),
+    ])
+    .await;
+    let app = merge_test_app(octocrab);
+    assert_eq!(
+        app.fetch_ci_status("example", "repo", "head").await,
+        CiStatus::Failing
+    );
+    let requests = server.await.expect("server");
+    assert!(requests.iter().any(|r| r.contains("per_page=100&page=2")));
+}
+
+#[tokio::test]
+async fn incomplete_check_results_cannot_pass_as_no_checks() {
+    let partial =
+        r#"{"total_count":1,"check_runs":[],"sha":"head","statuses":[],"state":"success"}"#;
+    let (octocrab, server) = rebase_test_client(vec![(200, partial.to_owned()); 2]).await;
+    let app = merge_test_app(octocrab);
+    let ci = app.fetch_ci_status("example", "repo", "head").await;
+    server.await.expect("test server");
+    assert_eq!(ci, crate::github::CiStatus::Unavailable);
+}
+
+#[tokio::test]
+async fn unreadable_ci_does_not_count_as_no_checks() {
+    let (octocrab, server) = rebase_test_client(vec![
+        (403, r#"{"message":"No access"}"#.to_owned()),
+        (403, r#"{"message":"No access"}"#.to_owned()),
+    ])
+    .await;
+    let app = merge_test_app(octocrab);
+    let ci = app.fetch_ci_status("example", "repo", "head").await;
+    let requests = server.await.expect("test server");
+    assert_eq!(ci.to_string(), "unavailable");
+    assert!(requests
+        .iter()
+        .all(|req| req.starts_with("GET /repos/example/repo/commits/head/")));
+}
+
+#[tokio::test]
+async fn approval_and_direct_merge_use_the_same_inspected_commit() {
+    let (octocrab, server) = rebase_test_client(vec![
+        (200, queue_snapshot(false, false)),
+        (200, approval_review()),
         (
             200,
             r#"{"status":"merged","details":{"sha":"merged-head"}}"#.to_owned(),
@@ -50,19 +168,35 @@ async fn approval_completes_direct_merge_with_the_head_fetched_after_approval() 
         .await
         .expect("approved and merged");
 
-    assert_matches!(outcome, ApprovalOutcome::Completed);
+    assert_matches!(outcome, ApprovalOutcome::Merged);
 
     let requests = server.await.expect("test server");
-    let approval = requests.get(2).expect("approval request");
+    let approval = requests.get(1).expect("approval request");
     let merge = requests.last().expect("merge request");
 
-    assert_eq!(requests.len(), 5);
+    assert_eq!(requests.len(), 3);
     assert!(approval.starts_with("POST /repos/example/repo/pulls/12/reviews "));
     assert!(approval.contains(r#""commit_id":"head""#));
     assert!(approval.contains(r#""event":"APPROVE""#));
     assert!(merge.starts_with("PUT /repos/example/repo/pulls/12/merge-async "));
-    assert!(merge.contains(r#""sha":"fresh-head""#));
+    assert!(merge.contains(r#""sha":"head""#));
     assert!(merge.contains(r#""merge_method":"squash""#));
+}
+
+#[tokio::test]
+async fn changed_head_requires_a_new_review() {
+    let (octocrab, server) = rebase_test_client(vec![(200, queue_snapshot(false, false))]).await;
+    let app = merge_test_app(octocrab);
+    let mut item = merge_info();
+    item.pr.head_sha = "listed-head".to_owned();
+
+    let error = app
+        .approve_and_merge(&item, (MergeMethod::Merge, true), true, None)
+        .await
+        .expect_err("must not approve a different commit");
+
+    assert!(format!("{error:?}").contains("changed"));
+    assert_eq!(server.await.expect("test server").len(), 1);
 }
 
 #[tokio::test]
@@ -70,28 +204,23 @@ async fn approval_watches_an_already_queued_pull_request_without_submitting_agai
     let (octocrab, server) = rebase_test_client(vec![(200, queue_snapshot(true, true))]).await;
     let app = merge_test_app(octocrab);
     let mut info = merge_info();
-    info.ci_status = crate::github::CiStatus::Pending;
+    info.pr.ci_status = crate::github::CiStatus::Pending;
 
     let outcome = app
         .approve_and_merge(&info, (MergeMethod::Merge, false), false, None)
         .await
         .expect("already queued");
 
-    assert_matches!(outcome, ApprovalOutcome::WatchForMerge);
+    assert_matches!(outcome, ApprovalOutcome::AlreadySubmitted);
     assert_eq!(server.await.expect("test server").len(), 1);
 }
 
 #[tokio::test]
-async fn pending_ci_without_auto_merge_returns_skipped_after_approval() {
-    let (octocrab, server) = rebase_test_client(vec![
-        (200, queue_snapshot(false, false)),
-        (200, conflicted_pr("true", "open")),
-        (200, approval_review()),
-    ])
-    .await;
+async fn pending_ci_without_auto_merge_skips_approval() {
+    let (octocrab, server) = rebase_test_client(vec![(200, queue_snapshot(false, false))]).await;
     let app = merge_test_app(octocrab);
     let mut info = merge_info();
-    info.ci_status = crate::github::CiStatus::Pending;
+    info.pr.ci_status = crate::github::CiStatus::Pending;
 
     let outcome = app
         .approve_and_merge(&info, (MergeMethod::Merge, false), false, None)
@@ -102,18 +231,13 @@ async fn pending_ci_without_auto_merge_returns_skipped_after_approval() {
 
     let requests = server.await.expect("test server");
 
-    assert_eq!(requests.len(), 3);
-    assert!(requests
-        .last()
-        .expect("approval request")
-        .starts_with("POST /repos/example/repo/pulls/12/reviews "));
+    assert_eq!(requests.len(), 1, "a skipped PR must not be approved");
 }
 
 #[tokio::test]
 async fn direct_merge_uses_async_api_and_waits_for_completion() {
     let pending = r#"{"status":"pending","details":{"uuid":"request-id","merge_method":"squash","merge_action":"direct_merge","expected_head_sha":"head","bypass_rules":false}}"#;
     let (octocrab, server) = rebase_test_client(vec![
-        (200, conflicted_pr("true", "open")),
         (202, pending.to_owned()),
         (200, pending.to_owned()),
         (
@@ -126,17 +250,17 @@ async fn direct_merge_uses_async_api_and_waits_for_completion() {
 
     tokio::time::timeout(
         Duration::from_secs(15),
-        app.direct_merge_pull_request("example", "repo", 12, MergeMethod::Squash, None),
+        app.direct_merge_pull_request(&merge_info(), MergeMethod::Squash, None),
     )
     .await
     .expect("merge completed within the test deadline")
     .expect("async merge completed");
 
     let requests = server.await.expect("test server");
-    let submit = requests.get(1).expect("merge request");
+    let submit = requests.first().expect("merge request");
 
     assert!(submit.starts_with("PUT /repos/example/repo/pulls/12/merge-async "));
-    assert!(requests.iter().skip(1).all(|request| {
+    assert!(requests.iter().all(|request| {
         let versions = request
             .lines()
             .filter(|line| {
@@ -151,7 +275,7 @@ async fn direct_merge_uses_async_api_and_waits_for_completion() {
     assert!(submit.contains(r#""merge_method":"squash""#));
     assert!(submit.contains(r#""merge_action":"direct_merge""#));
     assert!(submit.contains(r#""bypass_rules":false"#));
-    assert!(requests.iter().skip(2).all(|request| {
+    assert!(requests.iter().skip(1).all(|request| {
         request.starts_with("GET /repos/example/repo/pulls/12/merge-async/request-id ")
     }));
 }
@@ -169,7 +293,7 @@ async fn queue_insertion_uses_async_api_without_a_merge_method() {
     let app = merge_test_app(octocrab);
 
     let outcome = app
-        .enqueue_pull_request("example", "repo", 12, "head", None)
+        .enqueue_pull_request(&merge_info(), None)
         .await
         .expect("queue insertion");
 
@@ -197,7 +321,7 @@ async fn queue_insertion_preserves_auto_merge_fallback_for_expected_checks() {
     let app = merge_test_app(octocrab);
 
     let outcome = app
-        .enqueue_pull_request("example", "repo", 12, "head", None)
+        .enqueue_pull_request(&merge_info(), None)
         .await
         .expect("required checks result");
 
@@ -225,7 +349,7 @@ async fn queue_insertion_distinguishes_already_merged_pull_requests() {
     let app = merge_test_app(octocrab);
 
     let outcome = app
-        .enqueue_pull_request("example", "repo", 12, "head", None)
+        .enqueue_pull_request(&merge_info(), None)
         .await
         .expect("already merged");
 
@@ -235,23 +359,20 @@ async fn queue_insertion_distinguishes_already_merged_pull_requests() {
 
 #[tokio::test]
 async fn direct_merge_does_not_report_queued_as_merged() {
-    let (octocrab, server) = rebase_test_client(vec![
-        (200, conflicted_pr("true", "open")),
-        (
-            200,
-            r#"{"status":"enqueued","details":{"message":"Already queued"}}"#.to_owned(),
-        ),
-    ])
+    let (octocrab, server) = rebase_test_client(vec![(
+        200,
+        r#"{"status":"enqueued","details":{"message":"Already queued"}}"#.to_owned(),
+    )])
     .await;
     let app = merge_test_app(octocrab);
 
     let error = app
-        .direct_merge_pull_request("example", "repo", 12, MergeMethod::Merge, None)
+        .direct_merge_pull_request(&merge_info(), MergeMethod::Merge, None)
         .await
         .expect_err("queue insertion is not a completed direct merge");
 
     assert!(format!("{error:?}").contains("direct merge is not complete"));
-    assert_eq!(server.await.expect("test server").len(), 2);
+    assert_eq!(server.await.expect("test server").len(), 1);
 }
 
 #[tokio::test]
@@ -406,7 +527,7 @@ async fn results_screen_polls_ci_queue_and_the_actual_merge() {
     let results = monitor_merge_results(
         &[&info],
         async |info| {
-            fetch_merge_progress(&octocrab, &info.owner, &info.repo_name, info.pr_number).await
+            fetch_merge_progress(&octocrab, &info.owner, &info.repo_name, info.pr.number).await
         },
         |_, progress| messages.push(progress.message().to_owned()),
         async |_, error| error,
@@ -448,7 +569,7 @@ async fn results_screen_retries_non_json_errors_until_the_merge_is_confirmed() {
     let results = monitor_merge_results(
         &[&info],
         async |info| {
-            fetch_merge_progress(&octocrab, &info.owner, &info.repo_name, info.pr_number).await
+            fetch_merge_progress(&octocrab, &info.owner, &info.repo_name, info.pr.number).await
         },
         |_, progress| messages.push(progress.message().to_owned()),
         async |_, error| error,
@@ -549,7 +670,6 @@ async fn async_merge_rejects_existing_requests_with_different_options() {
 #[tokio::test]
 async fn direct_merge_does_not_resubmit_after_a_poll_failure() {
     let (octocrab, server) = rebase_test_client(vec![
-        (200, conflicted_pr("true", "open")),
         (202, pending_merge("merge", "direct_merge", "head", false)),
         (403, r#"{"message":"Resource not accessible"}"#.to_owned()),
     ])
@@ -557,7 +677,7 @@ async fn direct_merge_does_not_resubmit_after_a_poll_failure() {
     let app = merge_test_app(octocrab);
 
     let error = app
-        .direct_merge_pull_request("example", "repo", 12, MergeMethod::Merge, None)
+        .direct_merge_pull_request(&merge_info(), MergeMethod::Merge, None)
         .await
         .expect_err("unconfirmed merge result");
 
@@ -566,7 +686,7 @@ async fn direct_merge_does_not_resubmit_after_a_poll_failure() {
         Some(AsyncMergeError::Unconfirmed)
     );
     assert!(format!("{error:?}").contains("Resource not accessible"));
-    assert_eq!(server.await.expect("test server").len(), 3);
+    assert_eq!(server.await.expect("test server").len(), 2);
 }
 
 #[tokio::test]
@@ -605,7 +725,7 @@ async fn queue_insertion_does_not_enable_auto_merge_for_other_failures() {
     let app = merge_test_app(octocrab);
 
     let error = app
-        .enqueue_pull_request("example", "repo", 12, "head", None)
+        .enqueue_pull_request(&merge_info(), None)
         .await
         .expect_err("required review failure");
 
@@ -615,15 +735,13 @@ async fn queue_insertion_does_not_enable_auto_merge_for_other_failures() {
 
 #[test]
 fn classifies_required_checks_expected_errors() {
-    assert!(messages_are_awaiting_required_checks([
+    assert!(awaiting_required_checks(
         "Pull request 4 of 4 required status checks are expected."
-    ]));
+    ));
 }
 
 #[test]
 fn rejects_unrelated_or_empty_required_check_errors() {
-    assert!(!messages_are_awaiting_required_checks([
-        "Pull request is not mergeable"
-    ]));
-    assert!(!messages_are_awaiting_required_checks([]));
+    assert!(!awaiting_required_checks("Pull request is not mergeable"));
+    assert!(!awaiting_required_checks(""));
 }

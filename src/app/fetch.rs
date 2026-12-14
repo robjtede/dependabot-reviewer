@@ -3,7 +3,7 @@ use std::{collections::HashMap, time::SystemTime};
 use error_stack::{Report, ResultExt as _};
 use futures_buffered::BufferedStreamExt as _;
 use futures_util::StreamExt as _;
-use octocrab::{models::StatusState, params::repos::Reference};
+use octocrab::models::StatusState;
 
 use super::App;
 use crate::{
@@ -12,54 +12,85 @@ use crate::{
 };
 
 impl App {
-    pub(crate) async fn fetch_ci_status(&self, owner: &str, repo: &str, branch: &str) -> CiStatus {
-        let reference = Reference::Branch(branch.to_string());
+    pub(crate) async fn fetch_ci_status(&self, owner: &str, repo: &str, sha: &str) -> CiStatus {
+        let route = format!("/repos/{owner}/{repo}/commits/{sha}");
+        let status = format!("{route}/status");
+        let checks = self.check_runs(&route);
+        let combined = self
+            .octocrab
+            .get::<octocrab::models::CombinedStatus, _, _>(status, None::<&()>);
+        let (checks, combined) = tokio::join!(checks, combined);
 
-        let commits = self.octocrab.commits(owner, repo);
-        let repos = self.octocrab.repos(owner, repo);
+        let (Ok(checks), Ok(combined)) = (&checks, &combined) else {
+            self.debug(&format!(
+                "Cannot read CI for {owner}/{repo}@{sha}: checks={:?}, status={:?}",
+                checks.err(),
+                combined.err()
+            ));
+            return CiStatus::Unavailable;
+        };
 
-        let check_runs_fut = commits.associated_check_runs(reference.clone()).send();
-        let combined_status_fut = repos.combined_status_for_ref(&reference);
+        if *checks == CiStatus::Unavailable || combined.sha != sha {
+            return CiStatus::Unavailable;
+        }
 
-        let (check_runs_result, status_result) = tokio::join!(check_runs_fut, combined_status_fut);
+        if combined.total_count == 0 {
+            return *checks;
+        }
 
-        let mut has_any_checks = false;
-        let mut has_pending = false;
-        let mut has_failure = false;
+        match combined.state {
+            StatusState::Failure | StatusState::Error => CiStatus::Failing,
+            _ if *checks == CiStatus::Failing => CiStatus::Failing,
+            StatusState::Success if *checks != CiStatus::Pending => CiStatus::Passing,
+            _ => CiStatus::Pending,
+        }
+    }
 
-        // Evaluate check runs (GitHub Actions, etc.)
-        if let Ok(list) = check_runs_result {
-            for run in &list.check_runs {
-                has_any_checks = true;
+    async fn check_runs(&self, route: &str) -> octocrab::Result<CiStatus> {
+        #[derive(serde::Deserialize)]
+        struct Runs {
+            total_count: usize,
+            check_runs: Vec<Run>,
+        }
+
+        #[derive(serde::Deserialize)]
+        struct Run {
+            conclusion: Option<String>,
+        }
+
+        let mut ci = CiStatus::NoChecks;
+        const PER_PAGE: usize = 100;
+        let mut page = 1;
+        loop {
+            let runs: Runs = self
+                .octocrab
+                .get(
+                    format!("{route}/check-runs?per_page={PER_PAGE}&page={page}"),
+                    None::<&()>,
+                )
+                .await?;
+
+            let offset = (page - 1) * PER_PAGE;
+            if runs.check_runs.len() != runs.total_count.saturating_sub(offset).min(PER_PAGE) {
+                return Ok(CiStatus::Unavailable);
+            }
+
+            for run in runs.check_runs {
                 match run.conclusion.as_deref() {
-                    Some("success" | "neutral" | "skipped") => {}
-                    Some(_) => has_failure = true,
-                    None => has_pending = true, // still running
+                    Some("success" | "neutral" | "skipped") => {
+                        if ci == CiStatus::NoChecks {
+                            ci = CiStatus::Passing;
+                        }
+                    }
+                    Some(_) => return Ok(CiStatus::Failing),
+                    None => ci = CiStatus::Pending,
                 }
             }
-        }
 
-        // Evaluate commit statuses (older CI systems)
-        if let Ok(combined) = status_result {
-            if combined.total_count > 0 {
-                has_any_checks = true;
-                match combined.state {
-                    StatusState::Failure | StatusState::Error => has_failure = true,
-                    StatusState::Pending => has_pending = true,
-                    StatusState::Success => {}
-                    _ => has_pending = true,
-                }
+            if page * PER_PAGE >= runs.total_count {
+                return Ok(ci);
             }
-        }
-
-        if !has_any_checks {
-            CiStatus::Unknown
-        } else if has_failure {
-            CiStatus::Failing
-        } else if has_pending {
-            CiStatus::Pending
-        } else {
-            CiStatus::Passing
+            page += 1;
         }
     }
 
@@ -94,8 +125,8 @@ impl App {
 
         let ci_futures = dependabot_prs.into_iter().map(|pr| async move {
             let head_ref = pr.head.ref_field.clone();
-            let ci_status = self.fetch_ci_status(owner, repo_name, &head_ref).await;
             let head_sha = pr.head.sha;
+            let ci_status = self.fetch_ci_status(owner, repo_name, &head_sha).await;
 
             self.debug(&format!(
                 "PR #{} head={} ci={}",
@@ -112,6 +143,7 @@ impl App {
                 title,
                 url: pr.html_url.map(|u| u.to_string()).unwrap_or_default(),
                 api_url: pr.url,
+                head_sha,
                 base_ref_name: pr.base.ref_field,
                 ci_status,
                 dep_update,

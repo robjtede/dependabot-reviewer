@@ -41,7 +41,7 @@ impl App {
 
             Confirm::with_theme(&ColorfulTheme::default())
                 .with_prompt(format!(
-                    "Remove GitHub notifications for confirmed merged PRs among {} PR(s) from this run (mark as done)?",
+                    "Mark notifications for {} merged PR(s) as done?",
                     pr_urls.len()
                 ))
                 .default(false)

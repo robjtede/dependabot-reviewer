@@ -8,7 +8,7 @@ use dialoguer::{theme::ColorfulTheme, Confirm};
 use error_stack::{Report, ResultExt as _};
 use octocrab::models::pulls::MergeableState;
 
-use super::{status_rows::PrStatusRows, App, MergeInfo};
+use super::{status_rows::PrStatusRows, App, ReviewItem};
 use crate::{
     app::{async_merge::AsyncMergeError, merge_results::MergeWaitCancelled},
     error::AppError,
@@ -29,7 +29,7 @@ struct RebaseRequested;
 impl App {
     pub(super) async fn handle_merge_failure(
         &self,
-        info: &MergeInfo,
+        info: &ReviewItem,
         error: Report<AppError>,
         statuses: Option<&PrStatusRows>,
     ) -> Report<AppError> {
@@ -41,9 +41,9 @@ impl App {
         if let Some(skipped) = error.downcast_ref::<MergeSkipped>() {
             let message = skipped.to_string();
             if let Some(statuses) = statuses {
-                statuses.finish_skipped(&info.repo, info.pr_number, &message);
+                statuses.finish_skipped(&info.repo, info.pr.number, &message);
             } else {
-                println!("  {}#{}: {message}", info.repo, info.pr_number);
+                println!("  {}#{}: {message}", info.repo, info.pr.number);
             }
 
             return error;
@@ -63,9 +63,9 @@ impl App {
         };
 
         if let Some(statuses) = statuses {
-            statuses.complete(&info.repo, info.pr_number, &format!("✗ {message}"));
+            statuses.complete(&info.repo, info.pr.number, &format!("✗ {message}"));
         } else {
-            println!("  {}#{}: {message}", info.repo, info.pr_number);
+            println!("  {}#{}: {message}", info.repo, info.pr.number);
         }
 
         let rebase_result = offer_rebase(&self.octocrab, info, &error, || {
@@ -73,7 +73,7 @@ impl App {
                 if !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
                     println!(
                         "  {}#{} needs a rebase. Comment `@dependabot rebase` on {} to request it.",
-                        info.repo, info.pr_number, info.url
+                        info.repo, info.pr.number, info.pr.url
                     );
                     return Ok(false);
                 }
@@ -81,7 +81,7 @@ impl App {
                 Confirm::with_theme(&ColorfulTheme::default())
                     .with_prompt(format!(
                         "{}#{} needs a rebase. Post `@dependabot rebase`?",
-                        info.repo, info.pr_number
+                        info.repo, info.pr.number
                     ))
                     .default(false)
                     .interact()
@@ -101,7 +101,7 @@ impl App {
 }
 
 fn finish_rebase_recovery(
-    info: &MergeInfo,
+    info: &ReviewItem,
     error: Report<AppError>,
     statuses: Option<&PrStatusRows>,
     rebase_result: Result<bool, Report<AppError>>,
@@ -111,11 +111,11 @@ fn finish_rebase_recovery(
             if let Some(statuses) = statuses {
                 statuses.complete(
                     &info.repo,
-                    info.pr_number,
+                    info.pr.number,
                     "Rebase requested; run again after CI completes",
                 );
             } else {
-                println!("  Rebase requested for {}#{}. Run the tool again after Dependabot updates the PR and CI completes.", info.repo, info.pr_number);
+                println!("  Rebase requested for {}#{}. Run the tool again after Dependabot updates the PR and CI completes.", info.repo, info.pr.number);
             }
 
             error.attach(RebaseRequested)
@@ -138,7 +138,7 @@ pub(super) fn is_reportable_merge_failure(error: &Report<AppError>) -> bool {
 
 async fn offer_rebase(
     octocrab: &octocrab::Octocrab,
-    info: &MergeInfo,
+    info: &ReviewItem,
     error: &Report<AppError>,
     confirm: impl FnOnce() -> Result<bool, Report<AppError>>,
 ) -> Result<bool, Report<AppError>> {
@@ -174,7 +174,7 @@ async fn offer_rebase(
     // state before offering a rebase.
     let pr = octocrab
         .pulls(&info.owner, &info.repo_name)
-        .get(info.pr_number)
+        .get(info.pr.number)
         .await
         .change_context(AppError::GitHubApi)
         .attach("Failed to check whether the pull request needs a rebase")?;
@@ -189,7 +189,7 @@ async fn offer_rebase(
 
     octocrab
         .issues(&info.owner, &info.repo_name)
-        .create_comment(info.pr_number, "@dependabot rebase")
+        .create_comment(info.pr.number, "@dependabot rebase")
         .await
         .change_context(AppError::Comment)
         .attach("Failed to post the Dependabot rebase request")?;
@@ -243,12 +243,12 @@ pub(super) async fn process_merge_batch<'a, T>(
     failures
 }
 
-pub(super) fn finish_cancelled_merge(info: &MergeInfo, statuses: Option<&PrStatusRows>) {
+pub(super) fn finish_cancelled_merge(info: &ReviewItem, statuses: Option<&PrStatusRows>) {
     let message = "Stopped waiting; GitHub can still process the request";
     if let Some(statuses) = statuses {
-        statuses.complete(&info.repo, info.pr_number, message);
+        statuses.complete(&info.repo, info.pr.number, message);
     } else {
-        println!("  {}#{}: {message}", info.repo, info.pr_number);
+        println!("  {}#{}: {message}", info.repo, info.pr.number);
     }
 }
 

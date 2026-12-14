@@ -1,7 +1,7 @@
 use clap::Parser as _;
 use error_stack::Report;
 
-use super::{App, MergeInfo, ReviewItem};
+use super::{App, ReviewItem};
 use crate::{
     app::{
         async_merge::{AsyncMerge, MergeOperation, MergeOutcome},
@@ -17,18 +17,8 @@ pub(super) fn conflicted_pr(mergeable: &str, state: &str) -> String {
     )
 }
 
-pub(super) fn merge_info() -> MergeInfo {
-    MergeInfo {
-        repo: "example/repo".to_owned(),
-        owner: "example".to_owned(),
-        repo_name: "repo".to_owned(),
-        pr_number: 12,
-        url: "https://example.com/pr/12".to_owned(),
-        base_ref_name: "main".to_owned(),
-        ci_status: CiStatus::Passing,
-        dep_update: None,
-        previously_reviewed: false,
-    }
+pub(super) fn merge_info() -> ReviewItem {
+    review_item(12, "Bump example from 1 to 2", CiStatus::Passing)
 }
 
 pub(super) async fn rebase_test_client(
@@ -142,6 +132,7 @@ pub(super) fn review_item(number: u64, title: &str, ci_status: CiStatus) -> Revi
             title: title.to_string(),
             url: format!("https://github.com/example/repo/pull/{}", number),
             api_url: format!("https://api.github.com/repos/example/repo/pulls/{number}"),
+            head_sha: "head".to_owned(),
             base_ref_name: "main".to_string(),
             ci_status,
             dep_update: None,

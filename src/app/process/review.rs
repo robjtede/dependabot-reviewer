@@ -16,20 +16,17 @@ impl App {
         let status_tasks = review_items
             .iter()
             .filter(|item| item.pr.ci_status == CiStatus::Pending)
-            .map(|item| {
-                let repo = item.repo.clone();
-                let owner = item.owner.clone();
-                let repo_name = item.repo_name.clone();
-                let pr_number = item.pr.number;
-                let base_ref_name = item.pr.base_ref_name.clone();
-
-                async move {
-                    let status = self
-                        .fetch_merge_queue_status(&owner, &repo_name, pr_number, &base_ref_name)
-                        .await?;
-
-                    Ok::<_, Report<_>>((repo, pr_number, status))
-                }
+            .map(|item| async move {
+                let pr = &item.pr;
+                let status = self
+                    .fetch_merge_queue_status(
+                        &item.owner,
+                        &item.repo_name,
+                        pr.number,
+                        &pr.base_ref_name,
+                    )
+                    .await?;
+                Ok::<_, Report<_>>((item.repo.clone(), pr.number, status))
             });
 
         let mut statuses = HashMap::<String, HashMap<u64, MergeQueueStatus>>::new();

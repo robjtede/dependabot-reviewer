@@ -1,23 +1,64 @@
 use std::collections::{hash_map::Entry, HashMap, HashSet};
 
-use semver::Version;
+use dialoguer::{theme::ColorfulTheme, Confirm};
+use error_stack::{Report, ResultExt as _};
 
-use crate::github::DepUpdate;
+use super::{ReviewItem, ReviewState};
+use crate::{
+    error::AppError,
+    github::{version, DepUpdate},
+};
 
-fn version(raw: &str) -> Option<Version> {
-    let raw = raw.trim_start_matches('v');
-    if let Ok(version) = Version::parse(raw) {
-        return Some(version);
+pub(super) fn ready_to_approve(
+    items: &[ReviewItem],
+    state: &ReviewState,
+    opened: &HashMap<String, String>,
+) -> Result<bool, Report<AppError>> {
+    let mut targets = unreviewed(items, state);
+    targets.retain(|item| opened.get(&item.pr.api_url) != Some(&item.pr.head_sha));
+
+    if !targets.is_empty()
+        && Confirm::with_theme(&ColorfulTheme::default())
+            .with_prompt(format!(
+                "Open {} unreviewed PR(s) before approval?",
+                targets.len()
+            ))
+            .default(true)
+            .interact()
+            .change_context(AppError::Interactive)?
+    {
+        for item in targets {
+            item.open()?;
+        }
+        return Confirm::with_theme(&ColorfulTheme::default())
+            .with_prompt("Finished reviewing? Continue with approval and merge?")
+            .default(false)
+            .interact()
+            .change_context(AppError::Interactive);
     }
 
-    let (major, minor) = raw.split_once('.').unwrap_or((raw, "0"));
-    Version::parse(&format!("{major}.{minor}.0")).ok()
+    Ok(true)
+}
+
+pub(super) fn unreviewed<'a>(items: &'a [ReviewItem], state: &ReviewState) -> Vec<&'a ReviewItem> {
+    let skipped = duplicates(items.iter().map(|item| item.pr.dep_update.as_ref()));
+    items
+        .iter()
+        .enumerate()
+        .filter(|(index, item)| {
+            !skipped.contains(index)
+                && !item
+                    .pr
+                    .dep_update
+                    .as_ref()
+                    .is_some_and(|update| state.is_previously_reviewed(update))
+        })
+        .map(|(_, item)| item)
+        .collect()
 }
 
 /// For a common target, the lowest starting version spans the largest update.
-pub(super) fn duplicates<'a>(
-    updates: impl Iterator<Item = Option<&'a DepUpdate>>,
-) -> HashSet<usize> {
+fn duplicates<'a>(updates: impl Iterator<Item = Option<&'a DepUpdate>>) -> HashSet<usize> {
     let mut representatives = HashMap::new();
     let mut skipped = HashSet::new();
 

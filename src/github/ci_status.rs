@@ -5,7 +5,8 @@ pub enum CiStatus {
     Passing,
     Failing,
     Pending,
-    Unknown,
+    NoChecks,
+    Unavailable,
 }
 
 impl std::fmt::Display for CiStatus {
@@ -14,18 +15,24 @@ impl std::fmt::Display for CiStatus {
             CiStatus::Passing => write!(f, "passing"),
             CiStatus::Failing => write!(f, "failing"),
             CiStatus::Pending => write!(f, "pending"),
-            CiStatus::Unknown => write!(f, "unknown"),
+            CiStatus::NoChecks => write!(f, "no checks"),
+            CiStatus::Unavailable => write!(f, "unavailable"),
         }
     }
 }
 
 impl CiStatus {
+    pub(crate) fn blocks_approval(self, allow_non_passing_ci: bool) -> bool {
+        self == Self::Unavailable || (self == Self::Failing && !allow_non_passing_ci)
+    }
+
     pub fn icon(self) -> console::StyledObject<&'static str> {
         match self {
             CiStatus::Passing => style("✓").green(),
             CiStatus::Failing => style("✗").red(),
             CiStatus::Pending => style("●").yellow(),
-            CiStatus::Unknown => style("○").dim(),
+            CiStatus::NoChecks => style("○").dim(),
+            CiStatus::Unavailable => style("?").yellow(),
         }
     }
 }
