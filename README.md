@@ -1,6 +1,8 @@
 # dependabot-reviewer
 
-Review a dependency update once across GitHub repositories. Choose which repositories to include, open the unreviewed changes, then approve and merge from the same list.
+Review each Dependabot update once, then approve and merge it across repositories.
+
+![Three pull requests across two repositories need just one review. Both Tokio updates target 1.50.0, and the Serde update was already reviewed.](docs/review.svg)
 
 ## Install
 
@@ -53,9 +55,7 @@ To search an entire organization for one run, replace `--repo owner/repository` 
 
 ## Review updates
 
-![Example review with three pull requests across two repositories. Both Tokio updates target 1.50.0 and the Serde update was already reviewed.](docs/review.svg)
-
-In this example, **Open Unreviewed in Browser** opens only `example/worker#76`. It covers both Tokio updates because it starts from the older version. You’ve already reviewed the Serde update.
+**Open Unreviewed in Browser** skips versions you’ve already approved. When several pull requests update the same package to the same version, it opens the one with the oldest starting version.
 
 **Approve + Merge** applies to all eligible pull requests in the selected repositories, including those you didn’t open. Use `--dry-run` to preview the action.
 
