@@ -24,14 +24,33 @@ cargo install dependabot-reviewer
 
 ## First run
 
-Authenticate with GitHub CLI and preview one repository.
+1. **Start the reviewer.** Open a terminal and run these commands. Skip `gh auth login` if you already signed in or set `GITHUB_TOKEN`.
+
+   ```sh
+   gh auth login
+   dependabot-reviewer
+   ```
+
+2. **Choose how to sign in.** If GitHub CLI confirms that you’re signed in, the reviewer asks whether to use it now and on future runs.
+
+   - **Yes** uses GitHub CLI. The reviewer saves your preference when you confirm your organizations. It never saves your token.
+   - **No** uses `GITHUB_TOKEN`. If you haven’t set it, the reviewer exits without saving anything. To use GitHub CLI just this once, run `dependabot-reviewer --use-gh-auth-token`.
+
+   You can change your preference later. See [Settings](#settings).
+
+3. **Choose organizations to track.** Press Space to select each organization. If one is missing, select **Enter other organization names**. Press Enter to confirm. If prompted, type the names separated by commas.
+
+4. **Choose repositories to review.** The reviewer saves your organizations and lists repositories with open Dependabot pull requests. Press Space to select repositories, then Enter to continue.
+
+### Preview one repository
+
+Replace `owner/repository` with the repository name, including its owner. This command skips setup and previews which pull requests the reviewer would approve and merge. It makes no changes to pull requests.
 
 ```sh
-gh auth login
 dependabot-reviewer --use-gh-auth-token --repo owner/repository --action approve-merge --dry-run
 ```
 
-For an interactive review, run `dependabot-reviewer --org owner`. Repeat `--org` to include more organizations. Press Space to select repositories and Enter to continue. You can also set `GITHUB_TOKEN`.
+To search an entire organization for one run, replace `--repo owner/repository` with `--org owner`. Repeat `--org` to search more organizations.
 
 ## Review updates
 
@@ -60,6 +79,18 @@ After posting either command, the tool watches the PR for a new commit or a repl
 **Close** closes the selected PRs. Preview any action with `--dry-run`. See `--help` for the command-line options.
 
 ## Settings
+
+Set `DEPENDABOT_REVIEWER_CONFIG` to the file path for settings and review history. To try setup without changing your usual file, run the following command in a terminal. The dry run saves your choices in the temporary file and makes no changes to pull requests.
+
+```sh
+DEPENDABOT_REVIEWER_CONFIG="$(mktemp -d)/state.toml" dependabot-reviewer --dry-run
+```
+
+Choose when to use GitHub CLI for authentication.
+
+- `--use-gh-auth-token` or `--use-gh-auth-token=once` uses GitHub CLI for this run only.
+- `--use-gh-auth-token=always` saves `use_gh_auth_token = true` under `[settings]` and exits. Future runs use GitHub CLI, including runs with `--org` or `--repo`.
+- `--use-gh-auth-token=never` saves `use_gh_auth_token = false` and exits. Future runs use `GITHUB_TOKEN` and skip the GitHub CLI prompt. You can still override this choice for one run.
 
 Save the default organizations with `dependabot-reviewer --org owner --save-default-orgs`. Run `dependabot-reviewer` to use them.
 

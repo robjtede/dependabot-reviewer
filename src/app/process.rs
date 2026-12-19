@@ -71,7 +71,7 @@ impl App {
         repos: &[String],
         merged_pr_urls: &mut HashSet<String>,
     ) -> Result<(), Report<AppError>> {
-        let state_path = ReviewState::default_path()?;
+        let state_path = ReviewState::path()?;
         self.debug(&format!("Reading state from {}", state_path));
         let mut review_state = ReviewState::load_from_path(&state_path)?;
 

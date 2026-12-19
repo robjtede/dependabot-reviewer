@@ -1,6 +1,6 @@
 use std::{
     cmp::Ordering,
-    fs,
+    env, fs,
     io::{ErrorKind, Write as _},
 };
 
@@ -29,6 +29,8 @@ pub struct ReviewState {
 struct ReviewSettings {
     #[serde(default)]
     default_orgs: Vec<String>,
+
+    use_gh_auth_token: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -39,7 +41,20 @@ struct ReviewEntry {
 }
 
 impl ReviewState {
-    pub(crate) fn default_path() -> Result<Utf8PathBuf, Report<AppError>> {
+    pub(super) fn path() -> Result<Utf8PathBuf, Report<AppError>> {
+        if let Some(path) = env::var_os("DEPENDABOT_REVIEWER_CONFIG") {
+            if path.is_empty() {
+                return Err(Report::new(AppError::InvalidInput)
+                    .attach("DEPENDABOT_REVIEWER_CONFIG must specify a file path"));
+            }
+
+            return Utf8PathBuf::from_path_buf(path.into())
+                .map_err(|path| {
+                    Report::new(AppError::InvalidInput).attach(path.display().to_string())
+                })
+                .attach("DEPENDABOT_REVIEWER_CONFIG must contain valid UTF-8");
+        }
+
         let config_root = dirs::config_dir()
             .ok_or_else(|| Report::new(AppError::Initialization))
             .attach("Unable to resolve user config directory")?;
@@ -106,7 +121,7 @@ impl ReviewState {
             .change_context(AppError::Initialization)
             .attach("Failed to serialize reviewer state")?;
 
-        let temp_path = path.with_extension("toml.tmp");
+        let temp_path = path.with_added_extension("tmp");
         let mut temp_file = fs::File::create(&temp_path)
             .change_context(AppError::Initialization)
             .attach_with(|| format!("Failed to create {}", temp_path))?;
@@ -132,6 +147,14 @@ impl ReviewState {
 
     pub(crate) fn set_default_orgs(&mut self, orgs: Vec<String>) {
         self.settings.default_orgs = orgs;
+    }
+
+    pub(super) fn use_gh_auth_token(&self) -> Option<bool> {
+        self.settings.use_gh_auth_token
+    }
+
+    pub(super) fn set_use_gh_auth_token(&mut self, enabled: bool) {
+        self.settings.use_gh_auth_token = Some(enabled);
     }
 
     pub(crate) fn highest_approved_for(&self, dep_type: &str, dep_name: &str) -> Option<&str> {

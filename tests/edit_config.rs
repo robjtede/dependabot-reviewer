@@ -22,6 +22,7 @@ fn command(home: &Path) -> Command {
         .arg("--edit-config")
         .env("HOME", home)
         .env("XDG_CONFIG_HOME", home.join("config"))
+        .env_remove("DEPENDABOT_REVIEWER_CONFIG")
         .env("VISUAL", "unused-visual-editor")
         .env_remove("GITHUB_TOKEN");
 

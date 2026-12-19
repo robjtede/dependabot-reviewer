@@ -32,9 +32,17 @@ pub struct Cli {
     #[arg(long)]
     pub allow_non_passing_ci: bool,
 
-    /// Get the GitHub token from `gh auth token`.
-    #[arg(long)]
-    pub use_gh_auth_token: bool,
+    /// Use `gh auth token` once. With =always or =never, save the preference and exit.
+    #[arg(
+        long,
+        value_enum,
+        value_name = "MODE",
+        num_args = 0..=1,
+        require_equals = true,
+        default_missing_value = "once",
+        conflicts_with = "edit_config"
+    )]
+    pub use_gh_auth_token: Option<GhAuthMode>,
 
     /// Enable verbose debug logging.
     #[arg(short, long)]
@@ -43,6 +51,13 @@ pub struct Cli {
     /// Action to apply to PRs. If omitted, prompts interactively.
     #[arg(short, long, value_enum)]
     pub action: Option<Action>,
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+pub enum GhAuthMode {
+    Once,
+    Always,
+    Never,
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -58,7 +73,7 @@ pub enum Action {
 mod tests {
     use clap::Parser as _;
 
-    use super::{Action, Cli};
+    use super::{Action, Cli, GhAuthMode};
 
     #[test]
     fn edit_config_conflicts_with_save_default_orgs() {
@@ -79,7 +94,7 @@ mod tests {
         let cli = Cli::try_parse_from(["dependabot-reviewer", "--use-gh-auth-token"])
             .expect("flag should parse");
 
-        assert!(cli.use_gh_auth_token);
+        assert!(matches!(cli.use_gh_auth_token, Some(GhAuthMode::Once)));
     }
 
     #[test]

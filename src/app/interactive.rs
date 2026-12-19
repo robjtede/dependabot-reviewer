@@ -1,10 +1,93 @@
 use std::collections::HashMap;
 
-use dialoguer::{theme::ColorfulTheme, MultiSelect};
+use dialoguer::{theme::ColorfulTheme, Input, MultiSelect};
 use error_stack::{Report, ResultExt as _};
+use octocrab::Octocrab;
 
 use super::App;
 use crate::error::AppError;
+
+pub(super) async fn choose_organizations(
+    client: Option<&Octocrab>,
+) -> Result<Vec<String>, Report<AppError>> {
+    println!("Choose the GitHub organizations to track. Your choices will be saved as defaults.");
+
+    let orgs = match client {
+        Some(client) => list_organizations(client).await.unwrap_or_else(|err| {
+            eprintln!("Could not list GitHub organizations: {err}");
+            Vec::new()
+        }),
+        None => Vec::new(),
+    };
+
+    let theme = ColorfulTheme::default();
+    let mut selected = Vec::new();
+
+    if !orgs.is_empty() {
+        let choices = MultiSelect::with_theme(&theme)
+            .with_prompt("Organizations (Space to select, Enter to confirm, Esc to cancel)")
+            .items(&orgs)
+            .item("Enter other organization names")
+            .interact_opt()
+            .change_context(AppError::Interactive)?
+            .unwrap_or_default();
+
+        selected.extend(choices.iter().filter_map(|&index| orgs.get(index)).cloned());
+
+        if !choices.contains(&orgs.len()) {
+            return Ok(selected);
+        }
+    }
+
+    let input = Input::<String>::with_theme(&theme)
+        .with_prompt("Organization names (comma-separated, blank to skip)")
+        .allow_empty(true)
+        .validate_with(|input: &String| {
+            if organization_names(input).all(valid_org_name) {
+                Ok(())
+            } else {
+                Err("Enter organization names such as rust-lang, separated by commas.")
+            }
+        })
+        .interact_text()
+        .change_context(AppError::Interactive)?;
+
+    for name in organization_names(&input) {
+        if !selected.iter().any(|org| org.eq_ignore_ascii_case(name)) {
+            selected.push(name.to_owned());
+        }
+    }
+
+    Ok(selected)
+}
+
+async fn list_organizations(client: &Octocrab) -> octocrab::Result<Vec<String>> {
+    let page = client.current().list_orgs().per_page(100).send().await?;
+    let mut orgs = client
+        .all_pages(page)
+        .await?
+        .into_iter()
+        .map(|org| org.login)
+        .collect::<Vec<_>>();
+    orgs.sort_by_cached_key(|org| org.to_ascii_lowercase());
+
+    Ok(orgs)
+}
+
+fn organization_names(input: &str) -> impl Iterator<Item = &str> {
+    input
+        .split(',')
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+}
+
+fn valid_org_name(name: &str) -> bool {
+    !name.starts_with('-')
+        && !name.ends_with('-')
+        && name
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || ch == '-')
+}
 
 impl App {
     pub(crate) fn select_repository_interactive(
