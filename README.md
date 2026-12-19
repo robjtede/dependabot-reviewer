@@ -10,6 +10,12 @@ Install a prebuilt binary with [`cargo-binstall`](https://github.com/cargo-bins/
 cargo binstall dependabot-reviewer
 ```
 
+Install from the [x52dev Homebrew tap](https://github.com/x52dev/homebrew-tap).
+
+```sh
+brew install x52dev/tap/dependabot-reviewer
+```
+
 Or build and install from source:
 
 ```sh
