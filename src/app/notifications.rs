@@ -44,7 +44,7 @@ impl App {
                     "Mark notifications for {} merged PR(s) as done?",
                     pr_urls.len()
                 ))
-                .default(false)
+                .default(true)
                 .interact()
         })
         .await;

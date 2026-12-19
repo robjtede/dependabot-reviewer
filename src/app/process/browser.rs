@@ -32,7 +32,7 @@ pub(super) fn ready_to_approve(
         }
         return Confirm::with_theme(&ColorfulTheme::default())
             .with_prompt("Finished reviewing? Continue with approval and merge?")
-            .default(false)
+            .default(true)
             .interact()
             .change_context(AppError::Interactive);
     }
