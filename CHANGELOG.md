@@ -6,6 +6,19 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 
 ## [Unreleased]
 
+## [0.2.0](https://github.com/robjtede/dependabot-reviewer/compare/v0.1.14...v0.2.0) - 2026-12-19
+
+### Added
+
+- improve authentication setup guidance
+- add interactive setup and saved GitHub auth preferences
+- track Dependabot rebase and recreate requests
+
+### Other
+
+- clarify how Dependabot updates are reviewed
+- add Homebrew tap installation instructions
+
 ## [0.1.14](https://github.com/robjtede/dependabot-reviewer/compare/v0.1.13...v0.1.14) - 2026-12-19
 
 ### Added
