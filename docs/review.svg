@@ -1,0 +1,43 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="820" height="518" viewBox="0 0 820 518" role="img" aria-labelledby="title description">
+  <title id="title">Example dependabot-reviewer session</title>
+  <desc id="description">Three pull requests have passing checks. The API and worker both update Tokio to 1.50.0. The Serde update was previously reviewed. Open Unreviewed in Browser is highlighted.</desc>
+  <style>
+    text { font: 18px 'SFMono-Regular', Consolas, 'Liberation Mono', monospace; fill: #e4e9f2 }
+    .title { font-size: 15px; fill: #b6c0d0 }
+    .bold { font-weight: 700; fill: #f4f7fc }
+    .dim { fill: #95a3b9 }
+    .green { fill: #68dfaa }
+    .red { fill: #ff8995 }
+    .amber { fill: #fac66e }
+    .cyan { fill: #69dcf8 }
+  </style>
+
+  <rect width="820" height="518" rx="12" fill="#111722"/>
+  <path d="M0 12Q0 0 12 0H808Q820 0 820 12V44H0Z" fill="#212a39"/>
+  <circle cx="24" cy="22" r="6" fill="#ff706b"/>
+  <circle cx="44" cy="22" r="6" fill="#ffca61"/>
+  <circle cx="64" cy="22" r="6" fill="#62d594"/>
+  <text x="410" y="27" text-anchor="middle" class="title">dependabot-reviewer</text>
+
+  <text x="24" y="76">Fetching PRs from 2 repositories</text>
+  <text x="46" y="100">Open PRs: 3 · Unreviewed updates: 1</text>
+
+  <text x="46" y="130" class="bold">example/api</text>
+  <text x="68" y="154"><tspan class="green">✓</tspan> #128: Bump tokio from 1.49.0 to 1.50.0 [<tspan class="red">unreviewed</tspan>]</text>
+  <text x="112" y="177" class="dim">https://github.com/example/api/pull/128</text>
+
+  <text x="68" y="211"><tspan class="green">✓</tspan> #125: Bump serde from 1.0.227 to 1.0.228 [<tspan class="dim">previously reviewed</tspan>]</text>
+  <text x="112" y="234" class="dim">https://github.com/example/api/pull/125</text>
+
+  <text x="46" y="268" class="bold">example/worker</text>
+  <text x="68" y="292"><tspan class="green">✓</tspan> #76: Bump tokio from 1.48.0 to 1.50.0 [<tspan class="red">unreviewed</tspan>]</text>
+  <text x="112" y="315" class="dim">https://github.com/example/worker/pull/76</text>
+
+  <text x="24" y="352" class="bold"><tspan class="amber">?</tspan> Choose action to apply to these PRs <tspan class="dim">›</tspan></text>
+  <text x="46" y="375">Approve + Merge</text>
+  <text x="24" y="398" class="cyan"><tspan class="green">❯</tspan> Open Unreviewed in Browser</text>
+  <text x="46" y="421">Rebase</text>
+  <text x="46" y="444">Recreate</text>
+  <text x="46" y="467">Close</text>
+  <text x="46" y="490">Refresh PR State</text>
+</svg>

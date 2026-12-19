@@ -16,7 +16,6 @@ use std::{
 
 use camino::Utf8Path;
 use console::style;
-use dialoguer::{theme::ColorfulTheme, Confirm};
 use error_stack::{Report, ResultExt as _};
 use octocrab::Octocrab;
 
@@ -39,7 +38,7 @@ impl App {
             cli,
             &ReviewState::path()?,
             interactive,
-            || Self::offer_gh_auth("Use GitHub CLI to authenticate now and on future runs?"),
+            || Self::offer_gh_auth(interactive::confirm_gh_auth_setup),
             interactive::choose_organizations,
         )
         .await
@@ -83,7 +82,7 @@ impl App {
         } else if let Ok(token) = env::var("GITHUB_TOKEN") {
             Some(token)
         } else if interactive && gh_preference.is_none() && !cli.dry_run {
-            Self::offer_gh_auth("No GitHub token found. Use GitHub CLI for this run?")?
+            Self::offer_gh_auth(interactive::confirm_gh_auth_once)?
         } else {
             None
         };
@@ -122,7 +121,9 @@ impl App {
         Ok(Some(Self { cli, octocrab }))
     }
 
-    fn offer_gh_auth(prompt: &str) -> Result<Option<String>, Report<AppError>> {
+    fn offer_gh_auth(
+        confirm: impl FnOnce() -> dialoguer::Result<bool>,
+    ) -> Result<Option<String>, Report<AppError>> {
         let signed_in = Command::new("gh")
             .args(["auth", "status"])
             .output()
@@ -132,11 +133,7 @@ impl App {
             return Ok(None);
         }
 
-        let use_gh = Confirm::with_theme(&ColorfulTheme::default())
-            .with_prompt(prompt)
-            .default(true)
-            .interact()
-            .change_context(AppError::Interactive)?;
+        let use_gh = confirm().change_context(AppError::Interactive)?;
 
         use_gh.then(Self::gh_auth_token).transpose()
     }

@@ -1,11 +1,47 @@
 use std::collections::HashMap;
 
-use dialoguer::{theme::ColorfulTheme, Input, MultiSelect};
+use dialoguer::{theme::ColorfulTheme, Confirm, Input, MultiSelect};
 use error_stack::{Report, ResultExt as _};
 use octocrab::Octocrab;
 
 use super::App;
 use crate::error::AppError;
+
+pub(super) fn confirm_gh_auth_setup() -> dialoguer::Result<bool> {
+    let theme = ColorfulTheme::default();
+    eprintln!("`gh auth status` confirmed a valid GitHub login.");
+
+    let use_gh = Confirm::with_theme(&theme)
+        .with_prompt("Use GitHub CLI to authenticate now and on future runs?")
+        .default(true)
+        .interact()?;
+
+    if !use_gh {
+        eprintln!("To run dependabot-reviewer, set the GITHUB_TOKEN environment variable");
+        eprintln!("or pass --use-gh-auth-token to use your GitHub CLI login.");
+        eprintln!("You can use --dry-run without authentication for public repositories.");
+
+        Input::<String>::with_theme(&theme)
+            .with_prompt("Type OK to acknowledge")
+            .validate_with(|input: &String| {
+                if input.trim().eq_ignore_ascii_case("ok") {
+                    Ok(())
+                } else {
+                    Err("Type OK to acknowledge the authentication requirements.")
+                }
+            })
+            .interact_text()?;
+    }
+
+    Ok(use_gh)
+}
+
+pub(super) fn confirm_gh_auth_once() -> dialoguer::Result<bool> {
+    Confirm::with_theme(&ColorfulTheme::default())
+        .with_prompt("No GitHub token found. Use GitHub CLI for this run?")
+        .default(true)
+        .interact()
+}
 
 pub(super) async fn choose_organizations(
     client: Option<&Octocrab>,
