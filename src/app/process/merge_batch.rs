@@ -8,7 +8,7 @@ use dialoguer::{theme::ColorfulTheme, Confirm};
 use error_stack::{Report, ResultExt as _};
 use octocrab::models::pulls::MergeableState;
 
-use super::{status_rows::PrStatusRows, App, ReviewItem};
+use super::{status_rows::PrStatusRows, updates::PendingUpdate, App, ReviewItem};
 use crate::{
     app::{async_merge::AsyncMergeError, merge_results::MergeWaitCancelled},
     error::AppError,
@@ -36,6 +36,7 @@ impl App {
         info: &ReviewItem,
         error: Report<AppError>,
         statuses: Option<&PrStatusRows>,
+        updates: &tokio::sync::mpsc::UnboundedSender<PendingUpdate>,
     ) -> Report<AppError> {
         if error.downcast_ref::<MergeWaitCancelled>().is_some() {
             finish_cancelled_merge(info, statuses);
@@ -65,7 +66,7 @@ impl App {
         };
 
         if let Some(statuses) = statuses {
-            statuses.complete(&info.repo, info.pr.number, &format!("✗ {message}"));
+            statuses.update(&info.repo, info.pr.number, &message);
         } else {
             println!("  {}#{}: {message}", info.repo, info.pr.number);
         }
@@ -98,31 +99,27 @@ impl App {
         })
         .await;
 
-        finish_rebase_recovery(info, error, statuses, rebase_result)
+        if !matches!(rebase_result, Ok(Some(_))) {
+            if let Some(statuses) = statuses {
+                statuses.complete(&info.repo, info.pr.number, &format!("✗ {message}"));
+            }
+        }
+
+        finish_rebase_recovery(error, updates, rebase_result)
     }
 }
 
 fn finish_rebase_recovery(
-    info: &ReviewItem,
     error: Report<AppError>,
-    statuses: Option<&PrStatusRows>,
-    rebase_result: Result<bool, Report<AppError>>,
+    updates: &tokio::sync::mpsc::UnboundedSender<PendingUpdate>,
+    rebase_result: Result<Option<PendingUpdate>, Report<AppError>>,
 ) -> Report<AppError> {
     match rebase_result {
-        Ok(true) => {
-            if let Some(statuses) = statuses {
-                statuses.complete(
-                    &info.repo,
-                    info.pr.number,
-                    "Rebase requested; run again after CI completes",
-                );
-            } else {
-                println!("  Rebase requested for {}#{}. Run the tool again after Dependabot updates the PR and CI completes.", info.repo, info.pr.number);
-            }
-
-            error.attach(RebaseRequested)
-        }
-        Ok(false) => error,
+        Ok(Some(update)) => match updates.send(update) {
+            Ok(()) => error.attach(RebaseRequested),
+            Err(_) => Report::new(AppError::Comment).attach("Could not track the rebase request"),
+        },
+        Ok(None) => error,
         Err(rebase_error) => rebase_error.attach("Could not request a Dependabot rebase"),
     }
 }
@@ -199,7 +196,7 @@ async fn offer_rebase(
     info: &ReviewItem,
     error: &Report<AppError>,
     confirm: impl FnOnce() -> Result<bool, Report<AppError>>,
-) -> Result<bool, Report<AppError>> {
+) -> Result<Option<PendingUpdate>, Report<AppError>> {
     let message_needs_rebase = |message: &str| {
         let message = message.to_ascii_lowercase();
 
@@ -225,7 +222,7 @@ async fn offer_rebase(
         };
 
     if !may_need_rebase {
-        return Ok(false);
+        return Ok(None);
     }
 
     // The branch can change after GitHub rejects the merge. Check its current
@@ -242,17 +239,12 @@ async fn offer_rebase(
         || (pr.mergeable != Some(false) && pr.mergeable_state != Some(MergeableState::Behind))
         || !confirm()?
     {
-        return Ok(false);
+        return Ok(None);
     }
 
-    octocrab
-        .issues(&info.owner, &info.repo_name)
-        .create_comment(info.pr.number, "@dependabot rebase")
+    PendingUpdate::post(octocrab, info, &pr.head.sha, "@dependabot rebase")
         .await
-        .change_context(AppError::Comment)
-        .attach("Failed to post the Dependabot rebase request")?;
-
-    Ok(true)
+        .map(Some)
 }
 
 pub(super) async fn process_merge_batch<'a, T>(
@@ -360,7 +352,7 @@ mod tests {
         .expect("declined rebase");
 
         assert!(prompted, "an outdated head branch should offer a rebase");
-        assert!(!requested);
+        assert!(requested.is_none());
         assert_eq!(server.await.expect("test server").len(), 3);
     }
 
@@ -396,7 +388,7 @@ mod tests {
         .expect("declined rebase");
 
         assert!(prompted);
-        assert!(!requested);
+        assert!(requested.is_none());
         assert_eq!(server.await.expect("test server").len(), 3);
     }
 
@@ -417,7 +409,7 @@ mod tests {
             let (octocrab, server) = rebase_test_client(vec![
                 (status, format!(r#"{{"message":"{message}"}}"#)),
                 (200, pr),
-                (201, r#"{"id":1,"node_id":"comment","url":"https://example.com/comment","html_url":"https://example.com/comment","user":{"login":"tester","id":1,"node_id":"user","gravatar_id":"","type":"User","site_admin":false,"avatar_url":"https://example.com","url":"https://example.com","html_url":"https://example.com","followers_url":"https://example.com","following_url":"https://example.com","gists_url":"https://example.com","starred_url":"https://example.com","subscriptions_url":"https://example.com","organizations_url":"https://example.com","repos_url":"https://example.com","events_url":"https://example.com","received_events_url":"https://example.com"},"created_at":"2026-09-17T00:00:00Z","body":"@dependabot rebase"}"#.to_owned()),
+                (201, POSTED_COMMENT.to_owned()),
             ])
             .await;
             let error = merge_test_error(&octocrab).await;
@@ -430,10 +422,15 @@ mod tests {
             .await
             .expect("rebase request");
 
-            assert!(requested, "PR should get a rebase request: {message}");
+            assert!(
+                requested.is_some(),
+                "PR should get a rebase request: {message}"
+            );
             assert!(prompted);
 
-            let error = finish_rebase_recovery(&merge_info(), error, None, Ok(requested));
+            let (updates, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+            let error = finish_rebase_recovery(error, &updates, Ok(requested));
+            receiver.try_recv().expect("watch the requested rebase");
             assert!(
                 !is_reportable_merge_failure(&error),
                 "rebase recovery must not fail the run: {error:?}"
@@ -449,6 +446,41 @@ mod tests {
             assert!(comment.starts_with("POST /repos/example/repo/issues/12/comments "));
             assert!(comment.ends_with(r#"{"body":"@dependabot rebase"}"#));
         }
+    }
+
+    #[tokio::test]
+    async fn tracks_recovery_from_the_head_checked_before_the_rebase() {
+        let mut info = merge_info();
+        info.pr.head_sha = "stale".to_owned();
+
+        let (octocrab, server) = rebase_test_client(vec![
+            (405, r#"{"message":"Pull Request is not mergeable"}"#.to_owned()),
+            (200, conflicted_pr("false", "open")),
+            (201, POSTED_COMMENT.to_owned()),
+            (200, r#"{"data":{"repository":{"pullRequest":{"headRefOid":"head","closed":false,"comments":{"nodes":[]}}}}}"#.to_owned()),
+            (200, r#"{"data":{"repository":{"pullRequest":{"headRefOid":"rebased","closed":false,"comments":{"nodes":[]}}}}}"#.to_owned()),
+        ]).await;
+        let error = merge_test_error(&octocrab).await;
+        let requested = offer_rebase(&octocrab, &info, &error, || Ok(true)).await;
+
+        let (updates, receiver) = tokio::sync::mpsc::unbounded_channel();
+        let error = finish_rebase_recovery(error, &updates, requested);
+        drop(updates);
+        assert!(!is_reportable_merge_failure(&error));
+
+        tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            crate::app::process::updates::monitor_updates(&octocrab, receiver, None),
+        )
+        .await
+        .expect("finish after a new commit")
+        .expect("track rebase");
+
+        let requests = tokio::time::timeout(std::time::Duration::from_secs(1), server)
+            .await
+            .expect("keep polling while the head is unchanged")
+            .expect("test server");
+        assert_eq!(requests.len(), 5);
     }
 
     #[tokio::test]
@@ -488,7 +520,7 @@ mod tests {
             .await
             .expect("ineligible PR");
 
-            assert!(!requested);
+            assert!(requested.is_none());
             assert!(
                 !prompted,
                 "mergeable_state={mergeable_state}, state={state}, merged={merged}"
@@ -517,11 +549,12 @@ mod tests {
         .await
         .expect("declined rebase");
 
-        assert!(!requested);
+        assert!(requested.is_none());
         assert!(prompted);
         assert_eq!(server.await.expect("test server").len(), 2);
 
-        let error = finish_rebase_recovery(&merge_info(), error, None, Ok(requested));
+        let (updates, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        let error = finish_rebase_recovery(error, &updates, Ok(requested));
         assert!(is_reportable_merge_failure(&error));
     }
 
@@ -546,7 +579,7 @@ mod tests {
             .await
             .expect("ineligible PR");
 
-            assert!(!requested);
+            assert!(requested.is_none());
             assert!(!prompted, "mergeable={mergeable}, state={state}");
             assert_eq!(server.await.expect("test server").len(), 2);
         }
@@ -570,7 +603,7 @@ mod tests {
             .await
             .expect("unrelated failure");
 
-            assert!(!requested);
+            assert!(requested.is_none());
             assert!(!prompted, "HTTP {status}");
             assert_eq!(server.await.expect("test server").len(), 1);
         }
@@ -614,7 +647,7 @@ mod tests {
             .expect("declined rebase");
 
             assert!(prompted);
-            assert!(!requested);
+            assert!(requested.is_none());
             assert_eq!(server.await.expect("test server").len(), 2);
         }
     }
@@ -640,12 +673,9 @@ mod tests {
         assert!(format!("{error:?}").contains("Resource not accessible"));
         assert_eq!(server.await.expect("test server").len(), 3);
 
-        let error = finish_rebase_recovery(
-            &merge_info(),
-            Report::new(AppError::ApproveMerge),
-            None,
-            Err(error),
-        );
+        let (updates, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        let error =
+            finish_rebase_recovery(Report::new(AppError::ApproveMerge), &updates, Err(error));
         assert!(is_reportable_merge_failure(&error));
         assert!(format!("{error:?}").contains("Resource not accessible"));
     }

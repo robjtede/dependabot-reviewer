@@ -37,7 +37,7 @@ For an interactive review, run `dependabot-reviewer --org owner`. Repeat `--org`
 
 1. **Open Unreviewed in Browser** opens one PR per dependency, ecosystem and target version. If several PRs update the same package to the same version, the one with the oldest starting version opens. PRs without a recognizable update open separately.
 2. **Approve + Merge** acts on the selected PRs, including previously reviewed updates. If you open tabs at the approval prompt, press Enter after review to start approval and merging, or press `n` to stop without submitting approvals. The tool checks the listed commit before approval and uses that commit for the merge request. If the commit changed, refresh and review it again.
-3. **Refresh PR State** reloads the list. After a rebase, use it to check the new commit and CI results.
+3. **Refresh PR State** reloads the list. Use it to check the latest CI results.
 
 The review history remembers the highest approved version of each dependency in each ecosystem. This controls which tabs open. It does not authorize a merge.
 
@@ -53,7 +53,11 @@ Interactive runs offer to mark notifications as done only for confirmed merges. 
 
 ### Other actions
 
-**Rebase** lets you select all PRs, failing PRs, repositories or individual PRs. **Recreate** asks Dependabot to rebuild the PRs. Use `--confirm` to approve each comment. **Close** closes the selected PRs. Preview any action with `--dry-run`. See `--help` for the command-line options.
+**Rebase** lets you select all PRs, failing PRs, repositories or individual PRs. **Recreate** asks Dependabot to rebuild the PRs. Use `--confirm` to approve each comment.
+
+After posting either command, the tool watches the PR for a new commit or a reply from Dependabot that it cannot update the PR. This also applies when you request a rebase after a blocked merge. Press Ctrl+C to stop waiting. Review the new commit before you approve and merge it.
+
+**Close** closes the selected PRs. Preview any action with `--dry-run`. See `--help` for the command-line options.
 
 ## Settings
 

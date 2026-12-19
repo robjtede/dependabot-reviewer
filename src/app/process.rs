@@ -5,6 +5,7 @@ mod merge_batch;
 mod rebase;
 mod review;
 mod status_rows;
+mod updates;
 
 #[cfg(test)]
 mod test_support;
@@ -28,6 +29,7 @@ use self::{
     rebase::select_rebase_items,
     review::{failing_ci_agent_prompt, review_badges},
     status_rows::{should_render_status_rows, PrStatusRows},
+    updates::{monitor_updates, PendingUpdate},
 };
 use super::{
     merge_results::{
@@ -226,7 +228,10 @@ impl App {
             }
 
             if self.cli.action.is_some()
-                || !matches!(action, Action::OpenUnreviewedInBrowser | Action::Rebase)
+                || !matches!(
+                    action,
+                    Action::OpenUnreviewedInBrowser | Action::Rebase | Action::Recreate
+                )
             {
                 return Ok(());
             }
@@ -364,42 +369,62 @@ impl App {
         }
 
         let rows = self.status_rows(items);
-        let requests = items.iter().map(|item| async move {
-            let number = item.pr.number;
-            match request {
-                Request::Comment(body) => {
-                    self.octocrab
-                        .issues(&item.owner, &item.repo_name)
-                        .create_comment(number, body)
+        let (updates, receiver) = tokio::sync::mpsc::unbounded_channel();
+        let submit = async {
+            let requests = items.iter().map(|item| async move {
+                let result = match request {
+                    Request::Comment(body) => {
+                        PendingUpdate::post(&self.octocrab, item, &item.pr.head_sha, body)
+                            .await
+                            .map(Some)
+                    }
+                    Request::Close => self
+                        .close_pull_request(&item.owner, &item.repo_name, item.pr.number)
                         .await
-                        .change_context(AppError::Comment)
-                        .attach_with(|| format!("Failed to comment on {}#{number}", item.repo))?;
-                }
-                Request::Close => {
-                    self.close_pull_request(&item.owner, &item.repo_name, number)
-                        .await?
-                }
-            }
-            Ok::<_, Report<AppError>>(item)
-        });
+                        .map(|()| None),
+                };
+                (item, result)
+            });
 
-        let mut stream = futures_util::stream::iter(requests).buffered_unordered(5);
-        while let Some(result) = stream.next().await {
-            let item = result?;
-            let message = match request {
-                Request::Close => "Closed",
-                Request::Comment(_) => "Dependabot request sent",
-            };
-            if let Some(rows) = &rows {
-                rows.finish_success(&item.repo, item.pr.number, message);
-            } else {
-                println!("  {}#{}: {message}", item.repo, item.pr.number);
+            let mut stream = futures_util::stream::iter(requests).buffered_unordered(5);
+            let mut result = Ok(());
+            while let Some((item, outcome)) = stream.next().await {
+                match outcome {
+                    Ok(Some(update)) => updates
+                        .send(update)
+                        .change_context(AppError::Comment)
+                        .attach("Could not track the Dependabot request")?,
+                    Ok(None) => {
+                        if let Some(rows) = &rows {
+                            rows.finish_success(&item.repo, item.pr.number, "Closed");
+                        } else {
+                            println!("  {}#{}: Closed", item.repo, item.pr.number);
+                        }
+                    }
+                    Err(error) => {
+                        if let Some(rows) = &rows {
+                            rows.complete(&item.repo, item.pr.number, "Request failed");
+                        }
+                        if matches!(request, Request::Close) {
+                            return Err(error);
+                        }
+                        result = result.and(Err(error));
+                    }
+                }
             }
-        }
+
+            drop(updates);
+            result
+        };
+
+        let (submitted, watched) = tokio::join!(
+            submit,
+            monitor_updates(&self.octocrab, receiver, rows.as_ref())
+        );
         if let Some(rows) = rows {
             rows.finish();
         }
-        Ok(())
+        submitted.and(watched)
     }
 
     fn status_rows(&self, items: &[ReviewItem]) -> Option<PrStatusRows> {
@@ -473,6 +498,8 @@ impl App {
         // branch. Watch queued PRs while the remaining submissions run.
         let (pending_tx, pending_rx) = tokio::sync::mpsc::unbounded_channel();
 
+        let (updates, receiver) = tokio::sync::mpsc::unbounded_channel();
+        let queued_updates = updates.clone();
         let submit_merges = async {
             let failures = process_merge_batch(
                 items,
@@ -510,7 +537,7 @@ impl App {
                     Ok(())
                 },
                 async |info, error| {
-                    self.handle_merge_failure(info, error, pr_statuses.as_ref())
+                    self.handle_merge_failure(info, error, pr_statuses.as_ref(), &updates)
                         .await
                 },
                 tokio::signal::ctrl_c(),
@@ -536,6 +563,7 @@ impl App {
             }
 
             drop(pending_tx);
+            drop(updates);
             Ok::<_, Report<AppError>>(failures)
         };
         let watch_merges = async {
@@ -568,16 +596,22 @@ impl App {
                     }
                 },
                 async |info, error| {
-                    self.handle_merge_failure(info, error, pr_statuses.as_ref())
+                    self.handle_merge_failure(info, error, pr_statuses.as_ref(), &queued_updates)
                         .await
                 },
                 tokio::signal::ctrl_c(),
             )
             .await;
 
+            drop(queued_updates);
             Ok::<_, Report<AppError>>(results)
         };
-        let (failures, results) = tokio::try_join!(submit_merges, watch_merges)?;
+        let merge = async { tokio::try_join!(submit_merges, watch_merges) };
+        let (merged, watched) = tokio::join!(
+            Box::pin(merge),
+            monitor_updates(&self.octocrab, receiver, pr_statuses.as_ref())
+        );
+        let (failures, results) = merged?;
         merged_pr_urls.extend(queued_merges);
 
         for info in results.cancelled {
@@ -588,7 +622,7 @@ impl App {
             rows.finish();
         }
 
-        finish_merge_batch(failures.into_iter().chain(results.failures))
+        finish_merge_batch(failures.into_iter().chain(results.failures)).and(watched)
     }
 
     async fn close_pull_request(
@@ -633,5 +667,34 @@ impl ReviewItem {
                 .attach_with(|| format!("open failed for {}", url));
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::{test_support::*, Request};
+
+    #[tokio::test]
+    async fn tracks_posted_commands_until_the_head_changes() {
+        for command in ["@dependabot rebase", "@dependabot recreate"] {
+            let (octocrab, server) = rebase_test_client(vec![
+                (201, POSTED_COMMENT.replace("@dependabot rebase", command)),
+                (200, r#"{"data":{"repository":{"pullRequest":{"headRefOid":"new-head","closed":false,"comments":{"nodes":[]}}}}}"#.to_owned()),
+            ]).await;
+            let app = merge_test_app(octocrab);
+
+            app.apply_requests(&[merge_info()], Request::Comment(command))
+                .await
+                .expect("follow the posted request");
+
+            let requests = tokio::time::timeout(Duration::from_secs(1), server)
+                .await
+                .expect("must check for a new commit after posting the command")
+                .expect("test server");
+            assert!(requests.first().expect("comment").contains(command));
+            assert!(requests.last().expect("follow-up").contains("headRefOid"));
+        }
     }
 }
