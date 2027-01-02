@@ -1,69 +1,17 @@
-use std::collections::HashMap;
-
 use console::style;
-use error_stack::Report;
-use futures_buffered::BufferedStreamExt;
-use futures_util::StreamExt as _;
 
-use super::{App, ReviewItem};
-use crate::{app::approval_workflow::MergeQueueStatus, error::AppError, github::CiStatus};
+use super::ReviewItem;
+use crate::github::ReviewStatus;
 
-impl App {
-    pub(super) async fn fetch_pending_review_statuses(
-        &self,
-        review_items: &[ReviewItem],
-    ) -> Result<HashMap<String, HashMap<u64, MergeQueueStatus>>, Report<AppError>> {
-        let status_tasks = review_items
-            .iter()
-            .filter(|item| item.pr.ci_status == CiStatus::Pending)
-            .map(|item| async move {
-                let pr = &item.pr;
-                let status = self
-                    .fetch_merge_queue_status(
-                        &item.owner,
-                        &item.repo_name,
-                        pr.number,
-                        &pr.base_ref_name,
-                    )
-                    .await?;
-                Ok::<_, Report<_>>((item.repo.clone(), pr.number, status))
-            });
-
-        let mut statuses = HashMap::<String, HashMap<u64, MergeQueueStatus>>::new();
-        let mut stream = futures_util::stream::iter(status_tasks).buffered_unordered(5);
-        while let Some(result) = stream.next().await {
-            let (repo, pr_number, status) = result?;
-            statuses.entry(repo).or_default().insert(pr_number, status);
-        }
-
-        Ok(statuses)
-    }
-}
-
-fn pending_status_badge(status: &MergeQueueStatus) -> String {
-    if status.already_queued {
-        format!("{}", style("queued").green())
-    } else if status.auto_merge_enabled {
-        format!("{}", style("auto-merge enabled").green())
-    } else if status.uses_merge_queue {
-        format!("{}", style("not queued").yellow())
-    } else {
-        format!("{}", style("not auto-merge enabled").yellow())
-    }
-}
-
-pub(super) fn review_badges(
-    previously_reviewed: bool,
-    pending_status: Option<&MergeQueueStatus>,
-) -> String {
+pub(super) fn review_badges(previously_reviewed: bool, status: &ReviewStatus) -> String {
     let mut badges = vec![if previously_reviewed {
         style("previously reviewed").dim().to_string()
     } else {
         style("unreviewed").red().to_string()
     }];
 
-    if let Some(status) = pending_status {
-        badges.push(pending_status_badge(status));
+    if status.queue_entry.is_none() && status.auto_merge_enabled {
+        badges.push(style("auto-merge enabled").green().to_string());
     }
 
     badges.join(", ")
@@ -72,7 +20,7 @@ pub(super) fn review_badges(
 pub(super) fn failing_ci_agent_prompt(review_items: &[ReviewItem]) -> Option<String> {
     let failing_items = review_items
         .iter()
-        .filter(|item| item.pr.ci_status == CiStatus::Failing)
+        .filter(|item| item.pr.status.has_failures)
         .collect::<Vec<_>>();
 
     if failing_items.is_empty() {
@@ -103,11 +51,11 @@ needs deeper investigation.",
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::app::process::test_support::*;
+    use crate::{app::process::test_support::*, github::CiStatus};
 
     #[test]
     fn unreviewed_pr_is_not_marked_as_unmergeable_in_list() {
-        let badges = review_badges(false, None);
+        let badges = review_badges(false, &ReviewStatus::default());
 
         assert_eq!(badges, "unreviewed");
     }
@@ -115,7 +63,11 @@ mod tests {
     #[test]
     fn agent_prompt_lists_only_prs_with_failing_ci() {
         let review_items = [
-            review_item(12, "Bump serde from 1.0.0 to 1.0.1", CiStatus::Failing),
+            review_item(
+                12,
+                "Bump serde from 1.0.0 to 1.0.1",
+                CiStatus::OptionalFailures,
+            ),
             review_item(11, "Bump tokio from 1.0.0 to 1.1.0", CiStatus::Passing),
         ];
 

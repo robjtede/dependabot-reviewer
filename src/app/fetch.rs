@@ -1,102 +1,33 @@
 use std::{collections::HashMap, time::SystemTime};
 
+use chrono::{DateTime, Utc};
 use error_stack::{Report, ResultExt as _};
 use futures_buffered::BufferedStreamExt as _;
 use futures_util::StreamExt as _;
-use octocrab::models::StatusState;
 
-use super::App;
+use super::{App, ReviewState};
 use crate::{
     error::AppError,
-    github::{parse_dep_update, CiStatus, PrInfo},
+    github::{parse_dep_update, PrInfo, ReviewStatus},
 };
 
 impl App {
-    pub(crate) async fn fetch_ci_status(&self, owner: &str, repo: &str, sha: &str) -> CiStatus {
-        let route = format!("/repos/{owner}/{repo}/commits/{sha}");
-        let status = format!("{route}/status");
-        let checks = self.check_runs(&route);
-        let combined = self
-            .octocrab
-            .get::<octocrab::models::CombinedStatus, _, _>(status, None::<&()>);
-        let (checks, combined) = tokio::join!(checks, combined);
-
-        let (Ok(checks), Ok(combined)) = (&checks, &combined) else {
-            self.debug(&format!(
-                "Cannot read CI for {owner}/{repo}@{sha}: checks={:?}, status={:?}",
-                checks.err(),
-                combined.err()
-            ));
-            return CiStatus::Unavailable;
-        };
-
-        if *checks == CiStatus::Unavailable || combined.sha != sha {
-            return CiStatus::Unavailable;
-        }
-
-        if combined.total_count == 0 {
-            return *checks;
-        }
-
-        match combined.state {
-            StatusState::Failure | StatusState::Error => CiStatus::Failing,
-            _ if *checks == CiStatus::Failing => CiStatus::Failing,
-            StatusState::Success if *checks != CiStatus::Pending => CiStatus::Passing,
-            _ => CiStatus::Pending,
-        }
-    }
-
-    async fn check_runs(&self, route: &str) -> octocrab::Result<CiStatus> {
-        #[derive(serde::Deserialize)]
-        struct Runs {
-            total_count: usize,
-            check_runs: Vec<Run>,
-        }
-
-        #[derive(serde::Deserialize)]
-        struct Run {
-            conclusion: Option<String>,
-        }
-
-        let mut ci = CiStatus::NoChecks;
-        const PER_PAGE: usize = 100;
-        let mut page = 1;
-        loop {
-            let runs: Runs = self
-                .octocrab
-                .get(
-                    format!("{route}/check-runs?per_page={PER_PAGE}&page={page}"),
-                    None::<&()>,
-                )
-                .await?;
-
-            let offset = (page - 1) * PER_PAGE;
-            if runs.check_runs.len() != runs.total_count.saturating_sub(offset).min(PER_PAGE) {
-                return Ok(CiStatus::Unavailable);
-            }
-
-            for run in runs.check_runs {
-                match run.conclusion.as_deref() {
-                    Some("success" | "neutral" | "skipped") => {
-                        if ci == CiStatus::NoChecks {
-                            ci = CiStatus::Passing;
-                        }
-                    }
-                    Some(_) => return Ok(CiStatus::Failing),
-                    None => ci = CiStatus::Pending,
-                }
-            }
-
-            if page * PER_PAGE >= runs.total_count {
-                return Ok(ci);
-            }
-            page += 1;
-        }
+    fn includes_pr(
+        &self,
+        state: &ReviewState,
+        repo: &str,
+        updated_at: Option<DateTime<Utc>>,
+    ) -> bool {
+        !self.cli.since_last_run
+            || state
+                .last_run(repo)
+                .is_none_or(|since| updated_at.is_none_or(|updated| updated >= since))
     }
 
     pub(crate) async fn fetch_dependabot_prs_for_repo(
         &self,
         repo: &str,
+        state: &ReviewState,
     ) -> Result<Vec<PrInfo>, Report<AppError>> {
         self.debug(&format!("Fetching PRs for {}", repo));
 
@@ -121,18 +52,29 @@ impl App {
                     .map(|u| u.login == "dependabot[bot]")
                     .unwrap_or(false)
             })
+            .filter(|pr| self.includes_pr(state, repo, pr.updated_at.or(pr.created_at)))
             .collect();
 
         let ci_futures = dependabot_prs.into_iter().map(|pr| async move {
             let head_ref = pr.head.ref_field.clone();
             let head_sha = pr.head.sha;
-            let ci_status = self.fetch_ci_status(owner, repo_name, &head_sha).await;
+            let status = match self
+                .fetch_merge_queue_status(owner, repo_name, pr.number, &pr.base.ref_field)
+                .await
+            {
+                Ok(status) if status.head_oid == head_sha => status.review,
+                Ok(_) => ReviewStatus::default(),
+                Err(error) => {
+                    self.debug(&format!("Cannot inspect {repo}#{}: {error:?}", pr.number));
+                    ReviewStatus::default()
+                }
+            };
 
             self.debug(&format!(
-                "PR #{} head={} ci={}",
+                "PR #{} head={} {}",
                 pr.number,
                 head_sha.get(..8).unwrap_or(&head_sha),
-                ci_status,
+                status.description(),
             ));
 
             let title = pr.title.unwrap_or_default();
@@ -145,7 +87,7 @@ impl App {
                 api_url: pr.url,
                 head_sha,
                 base_ref_name: pr.base.ref_field,
-                ci_status,
+                status,
                 dep_update,
             }
         });
@@ -161,6 +103,7 @@ impl App {
 
     pub(crate) async fn aggregate_repos_with_counts(
         &self,
+        state: &ReviewState,
     ) -> Result<HashMap<String, usize>, Report<AppError>> {
         println!("Finding dependabot PRs for {} orgs", self.cli.org.len());
 
@@ -200,6 +143,10 @@ impl App {
                 let repo_url = &issue.repository_url;
                 let path = repo_url.path();
                 if let Some(name_with_owner) = path.strip_prefix("/repos/") {
+                    if !self.includes_pr(state, name_with_owner, Some(issue.updated_at)) {
+                        continue;
+                    }
+
                     let count = repo_counts.entry(name_with_owner.to_string()).or_insert(0);
                     *count += 1;
                 }

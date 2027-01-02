@@ -7,7 +7,7 @@ use octocrab::{FromResponse as _, GraphqlResponse, Octocrab};
 use serde::Deserialize;
 
 use super::async_merge::{AsyncMerge, AsyncMergeError, MergeOutcome, MergeStatus};
-use crate::error::AppError;
+use crate::{error::AppError, github::QueueEntry};
 
 const POLL_INTERVAL: Duration = Duration::from_secs(2);
 const STATUS_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
@@ -367,18 +367,7 @@ impl PullRequestProgress {
         }
 
         if let Some(entry) = self.merge_queue_entry {
-            let state = match entry.state.as_str() {
-                "AWAITING_CHECKS" => "waiting for queue CI to pass",
-                "LOCKED" => "locked",
-                "MERGEABLE" => "ready to merge",
-                "UNMERGEABLE" => "blocked; check queue requirements",
-                _ => "queued",
-            };
-
-            return Ok(MergeProgress::Waiting(format!(
-                "In merge queue (position {}); {state}",
-                entry.position
-            )));
+            return Ok(MergeProgress::Waiting(entry.to_string()));
         }
 
         if self.auto_merge_request.is_none() {
@@ -391,17 +380,17 @@ impl PullRequestProgress {
             .into_iter()
             .flatten()
             .find_map(|node| node.commit.status_check_rollup);
-        let message = match ci.as_ref().map(|ci| ci.state.as_str()) {
-            Some("ERROR" | "FAILURE") => "CI failed; fix or rerun checks to continue",
-            Some("PENDING" | "EXPECTED") => "Waiting for CI to pass",
-            _ => match self.merge_state_status.as_str() {
-                "BEHIND" => "Behind base branch; rebase or update the branch to continue",
-                "BLOCKED" => "Waiting for merge requirements (reviews or branch rules)",
-                "DRAFT" => "Waiting for pull request to be marked ready for review",
-                "CLEAN" | "HAS_HOOKS" => "Waiting for GitHub to merge",
-                "UNSTABLE" => "Waiting for CI to pass",
-                _ => "Waiting for GitHub to determine merge status",
+        let message = match self.merge_state_status.as_str() {
+            "BEHIND" => "Behind base branch; rebase or update the branch to continue",
+            "DRAFT" => "Waiting for pull request to be marked ready for review",
+            "CLEAN" | "HAS_HOOKS" => "Waiting for GitHub to merge",
+            "UNSTABLE" => "Waiting for GitHub to merge (optional checks not passing)",
+            "BLOCKED" => match ci.as_ref().map(|ci| ci.state.as_str()) {
+                Some("ERROR" | "FAILURE") => "Merge blocked. CI failed. Check merge requirements",
+                Some("PENDING" | "EXPECTED") => "Waiting for CI to pass",
+                _ => "Waiting for merge requirements (reviews or branch rules)",
             },
+            _ => "Waiting for GitHub to determine merge status",
         };
 
         Ok(MergeProgress::Waiting(message.to_owned()))
@@ -413,12 +402,6 @@ pub(crate) fn merge_failed(message: &str) -> Report<AppError> {
         message: message.to_owned(),
     })
     .change_context(AppError::ApproveMerge)
-}
-
-#[derive(Deserialize)]
-struct QueueEntry {
-    position: u64,
-    state: String,
 }
 
 #[derive(Deserialize)]
@@ -486,12 +469,12 @@ mod tests {
             (
                 Some("FAILURE"),
                 "BLOCKED",
-                "CI failed; fix or rerun checks to continue",
+                "Merge blocked. CI failed. Check merge requirements",
             ),
             (
                 Some("ERROR"),
                 "UNSTABLE",
-                "CI failed; fix or rerun checks to continue",
+                "Waiting for GitHub to merge (optional checks not passing)",
             ),
             (
                 Some("SUCCESS"),
@@ -529,7 +512,7 @@ mod tests {
 
         assert_eq!(
             pr.progress().expect("queued progress").message(),
-            "In merge queue (position 3); waiting for queue CI to pass"
+            "In merge queue (position 3) · waiting for queue CI to pass"
         );
     }
 
@@ -595,9 +578,9 @@ mod tests {
                 rounds.set(rounds.get() + 1);
                 Ok(match rounds.get() {
                     1..=66 => MergeProgress::Waiting("Waiting for CI to pass".to_owned()),
-                    67 => MergeProgress::Waiting("In merge queue (position 2); queued".to_owned()),
+                    67 => MergeProgress::Waiting("In merge queue (position 2) · queued".to_owned()),
                     68 => MergeProgress::Waiting(
-                        "In merge queue (position 1); waiting for queue CI to pass".to_owned(),
+                        "In merge queue (position 1) · waiting for queue CI to pass".to_owned(),
                     ),
                     _ => MergeProgress::Merged,
                 })
@@ -615,8 +598,8 @@ mod tests {
             messages,
             [
                 "Waiting for CI to pass",
-                "In merge queue (position 2); queued",
-                "In merge queue (position 1); waiting for queue CI to pass",
+                "In merge queue (position 2) · queued",
+                "In merge queue (position 1) · waiting for queue CI to pass",
                 "Merged"
             ]
         );

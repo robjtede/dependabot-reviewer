@@ -8,7 +8,7 @@ use crate::{
         merge_results::wait_for_async_merge,
     },
     error::AppError,
-    github::{CiStatus, PrInfo},
+    github::{CiStatus, PrInfo, ReviewStatus},
 };
 
 pub(super) fn conflicted_pr(mergeable: &str, state: &str) -> String {
@@ -98,6 +98,7 @@ pub(super) fn merge_test_app(octocrab: octocrab::Octocrab) -> App {
         cli: crate::cli::Cli::try_parse_from(["dependabot-reviewer", "--repo", "example/repo"])
             .expect("test CLI"),
         octocrab,
+        authenticated: true,
     }
 }
 
@@ -134,7 +135,11 @@ pub(super) fn review_item(number: u64, title: &str, ci_status: CiStatus) -> Revi
             api_url: format!("https://api.github.com/repos/example/repo/pulls/{number}"),
             head_sha: "head".to_owned(),
             base_ref_name: "main".to_string(),
-            ci_status,
+            status: ReviewStatus {
+                ci: Some(ci_status),
+                has_failures: ci_status == CiStatus::OptionalFailures,
+                ..ReviewStatus::default()
+            },
             dep_update: None,
         },
     }

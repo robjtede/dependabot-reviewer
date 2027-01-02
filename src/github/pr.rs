@@ -30,8 +30,54 @@ pub struct PrInfo {
     pub api_url: String,
     pub head_sha: String,
     pub base_ref_name: String,
-    pub ci_status: CiStatus,
+    pub status: ReviewStatus,
     pub dep_update: Option<DepUpdate>,
+}
+
+#[derive(Debug, Clone, serde::Deserialize)]
+pub(crate) struct QueueEntry {
+    pub position: u64,
+    pub state: String,
+}
+
+impl std::fmt::Display for QueueEntry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let state = match self.state.as_str() {
+            "AWAITING_CHECKS" => "waiting for queue CI to pass",
+            "LOCKED" => "locked",
+            "MERGEABLE" => "ready to merge",
+            "UNMERGEABLE" => "blocked by queue requirements",
+            _ => "queued",
+        };
+
+        write!(f, "In merge queue (position {}) · {state}", self.position)
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub(crate) struct ReviewStatus {
+    pub ci: Option<CiStatus>,
+    pub has_failures: bool,
+    pub queue_entry: Option<QueueEntry>,
+    pub auto_merge_enabled: bool,
+}
+
+impl ReviewStatus {
+    pub(crate) fn allows_approval(&self, include_failing_ci: bool) -> bool {
+        self.ci
+            .is_some_and(|ci| ci.allows_approval(include_failing_ci))
+    }
+
+    pub(crate) fn description(&self) -> String {
+        if let Some(entry) = &self.queue_entry {
+            return entry.to_string();
+        }
+
+        self.ci.map_or_else(
+            || "merge status unavailable".to_owned(),
+            |ci| ci.to_string(),
+        )
+    }
 }
 
 pub fn parse_dep_update(title: &str, head_ref: &str) -> Option<DepUpdate> {

@@ -68,7 +68,6 @@ impl App {
     pub(super) async fn approval_plan(
         &self,
         item: &ReviewItem,
-        allow_auto_merge: bool,
         allow_non_passing_ci: bool,
     ) -> Result<(ApprovalMode, MergeQueueStatus), Report<AppError>> {
         let pr = &item.pr;
@@ -79,14 +78,14 @@ impl App {
             return Err(Report::new(AppError::ApproveMerge).attach(MergeSkipped::HeadChanged));
         }
 
-        let mode = status.plan(pr.ci_status, allow_auto_merge, allow_non_passing_ci);
+        let mode = status.plan(allow_non_passing_ci);
         Ok((mode, status))
     }
 
     pub(super) async fn approve_and_merge(
         &self,
         item: &ReviewItem,
-        (method, allow_auto_merge): (MergeMethod, bool),
+        method: MergeMethod,
         allow_non_passing_ci: bool,
         statuses: Option<&PrStatusRows>,
     ) -> Result<ApprovalOutcome, Report<AppError>> {
@@ -97,14 +96,12 @@ impl App {
         };
 
         update("Checking merge requirements");
-        let (mode, status) = self
-            .approval_plan(item, allow_auto_merge, allow_non_passing_ci)
-            .await?;
+        let (mode, status) = self.approval_plan(item, allow_non_passing_ci).await?;
         self.debug(&format!("PR #{number} merge plan: {mode:?}"));
 
         let action = match mode {
             ApprovalMode::Skip => {
-                let reason = format!("CI {}", pr.ci_status);
+                let reason = status.review.description();
                 if let Some(rows) = statuses {
                     rows.finish_skipped(&item.repo, number, &reason);
                 } else {
@@ -122,10 +119,6 @@ impl App {
         update("Approving pull request");
         self.approve_pull_request(item).await?;
 
-        let enable_auto_merge = || {
-            self.enable_auto_merge_for_pull_request(&status.pull_request_id, &pr.head_sha, method)
-        };
-
         let outcome = match action {
             MergeAction::Direct => match self
                 .submit_merge(item, MergeOperation::Direct(method), statuses)
@@ -138,14 +131,15 @@ impl App {
                 EnqueuePullRequestOutcome::Merged => ApprovalOutcome::Merged,
                 EnqueuePullRequestOutcome::Queued => ApprovalOutcome::ApprovedAndWaiting,
                 EnqueuePullRequestOutcome::AwaitingRequiredChecks => {
-                    enable_auto_merge().await?;
+                    self.enable_auto_merge_for_pull_request(
+                        &status.pull_request_id,
+                        &pr.head_sha,
+                        method,
+                    )
+                    .await?;
                     ApprovalOutcome::ApprovedAndWaiting
                 }
             },
-            MergeAction::EnableAutoMerge => {
-                enable_auto_merge().await?;
-                ApprovalOutcome::ApprovedAndWaiting
-            }
             MergeAction::RefreshApproval => ApprovalOutcome::ApprovedAndWaiting,
         };
 

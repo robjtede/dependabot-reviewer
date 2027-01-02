@@ -218,6 +218,7 @@ mod tests {
             cli: crate::cli::Cli::try_parse_from(["dependabot-reviewer", "--repo", "example/repo"])
                 .expect("test CLI"),
             octocrab,
+            authenticated: true,
         }
     }
 

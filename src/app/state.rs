@@ -1,10 +1,12 @@
 use std::{
     cmp::Ordering,
+    collections::BTreeMap,
     env, fs,
     io::{ErrorKind, Write as _},
 };
 
 use camino::{Utf8Path, Utf8PathBuf};
+use chrono::{DateTime, Utc};
 use error_stack::{Report, ResultExt as _};
 use serde::{Deserialize, Serialize};
 
@@ -23,6 +25,9 @@ pub struct ReviewState {
 
     #[serde(default)]
     entries: Vec<ReviewEntry>,
+
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    last_run: BTreeMap<String, DateTime<Utc>>,
 }
 
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
@@ -155,6 +160,16 @@ impl ReviewState {
 
     pub(super) fn set_use_gh_auth_token(&mut self, enabled: bool) {
         self.settings.use_gh_auth_token = Some(enabled);
+    }
+
+    pub(super) fn last_run(&self, repo: &str) -> Option<DateTime<Utc>> {
+        self.last_run.get(&repo.to_ascii_lowercase()).copied()
+    }
+
+    pub(super) fn record_run(&mut self, repos: &[String], started_at: DateTime<Utc>) {
+        for repo in repos {
+            self.last_run.insert(repo.to_ascii_lowercase(), started_at);
+        }
     }
 
     pub(crate) fn highest_approved_for(&self, dep_type: &str, dep_name: &str) -> Option<&str> {

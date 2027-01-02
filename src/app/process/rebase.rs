@@ -5,7 +5,7 @@ use dialoguer::{theme::ColorfulTheme, MultiSelect, Select};
 use error_stack::{Report, ResultExt as _};
 
 use super::ReviewItem;
-use crate::{error::AppError, github::CiStatus};
+use crate::error::AppError;
 
 pub(super) fn select_rebase_items(
     review_items: Vec<ReviewItem>,
@@ -88,10 +88,7 @@ enum RebaseScope {
 fn rebase_scopes(review_items: &[ReviewItem]) -> Vec<RebaseScope> {
     let mut scopes = vec![RebaseScope::All];
 
-    if review_items
-        .iter()
-        .any(|item| item.pr.ci_status == CiStatus::Failing)
-    {
+    if review_items.iter().any(|item| item.pr.status.has_failures) {
         scopes.push(RebaseScope::FailingCi);
     }
 
@@ -124,7 +121,7 @@ impl RebaseSelection {
             .filter_map(|(index, item)| {
                 let selected = match &self {
                     Self::All => true,
-                    Self::FailingCi => item.pr.ci_status == CiStatus::Failing,
+                    Self::FailingCi => item.pr.status.has_failures,
                     Self::Repositories(repos) => repos.contains(&item.repo),
                     Self::PullRequests(indices) => indices.contains(&index),
                 };
@@ -138,12 +135,16 @@ impl RebaseSelection {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::app::process::test_support::review_item;
+    use crate::{app::process::test_support::review_item, github::CiStatus};
 
     fn review_items() -> Vec<ReviewItem> {
         let first = review_item(12, "Bump serde from 1.0.0 to 1.0.1", CiStatus::Passing);
-        let second = review_item(11, "Bump tokio from 1.0.0 to 1.1.0", CiStatus::Pending);
-        let mut third = review_item(12, "Bump serde from 1.0.0 to 1.0.1", CiStatus::Failing);
+        let second = review_item(11, "Bump tokio from 1.0.0 to 1.1.0", CiStatus::Blocked);
+        let mut third = review_item(
+            12,
+            "Bump serde from 1.0.0 to 1.0.1",
+            CiStatus::OptionalFailures,
+        );
         third.repo = "example/other".to_owned();
         third.repo_name = "other".to_owned();
 
@@ -162,7 +163,7 @@ mod tests {
     fn single_repository_omits_repository_rebase_scope() {
         let review_items = [
             review_item(12, "Bump serde from 1.0.0 to 1.0.1", CiStatus::Passing),
-            review_item(11, "Bump tokio from 1.0.0 to 1.1.0", CiStatus::Pending),
+            review_item(11, "Bump tokio from 1.0.0 to 1.1.0", CiStatus::Blocked),
         ];
 
         assert_eq!(
@@ -174,7 +175,12 @@ mod tests {
     #[test]
     fn multiple_repositories_include_repository_rebase_scope() {
         let mut review_items = review_items();
-        review_items.last_mut().expect("third PR").pr.ci_status = CiStatus::NoChecks;
+        review_items
+            .last_mut()
+            .expect("third PR")
+            .pr
+            .status
+            .has_failures = false;
 
         assert_eq!(
             rebase_scopes(&review_items),
@@ -209,7 +215,7 @@ mod tests {
         let review_items = [review_item(
             12,
             "Bump serde from 1.0.0 to 1.0.1",
-            CiStatus::Failing,
+            CiStatus::OptionalFailures,
         )];
 
         assert_eq!(
@@ -225,8 +231,10 @@ mod tests {
     #[test]
     fn rebase_failing_ci_keeps_only_failing_prs() {
         let mut review_items = review_items();
-        review_items.push(review_item(10, "Bump bytes to 1.0.1", CiStatus::NoChecks));
-        review_items.push(review_item(9, "Bump futures to 0.3.32", CiStatus::Failing));
+        review_items.push(review_item(10, "Bump bytes to 1.0.1", CiStatus::Passing));
+        let mut required_failure = review_item(9, "Bump futures to 0.3.32", CiStatus::Blocked);
+        required_failure.pr.status.has_failures = true;
+        review_items.push(required_failure);
 
         let selected: Vec<_> = RebaseSelection::FailingCi
             .apply(review_items)

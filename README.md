@@ -53,13 +53,33 @@ dependabot-reviewer --use-gh-auth-token --repo owner/repository --action approve
 
 To search an entire organization for one run, replace `--repo owner/repository` with `--org owner`. Repeat `--org` to search more organizations.
 
+### Review changes since your last run
+
+```sh
+dependabot-reviewer --since-last-run
+```
+
+This lists only open Dependabot pull requests that GitHub marks as opened or updated since your last successful review of each repository. The first review includes all open Dependabot pull requests. Omit the flag to see them all again, for example after CI finishes.
+
+Each successful review saves its start time for the repositories you selected, even without the flag. Dry runs, failed runs, and listing repositories without selecting any leave those times unchanged.
+
 ## Review updates
 
 **Open Unreviewed in Browser** skips versions you’ve already approved. When several pull requests update the same package to the same version, it opens the one with the oldest starting version.
 
 **Approve + Merge** applies to all eligible pull requests in the selected repositories, including those you didn’t open. Use `--dry-run` to preview the action.
 
-The reviewer skips pull requests with failing checks by default and can enable auto-merge while checks are pending. If GitHub can’t report the results, approval stays blocked even with `--allow-non-passing-ci`.
+| Status                                          | Approve + Merge   | Approve + Merge (include failing optional checks) |
+| ----------------------------------------------- | ----------------- | ------------------------------------------------- |
+| ✓ Mergeable, CI green                           | Approve and merge | Approve and merge                                 |
+| ! Mergeable, optional checks failing or pending | Skip              | Approve and merge                                 |
+| ✗ GitHub blocks the merge                       | Skip              | Skip                                              |
+
+Use `--allow-non-passing-ci` to include mergeable pull requests with failing or pending optional checks. Neither option bypasses branch rules. If a required check fails or has not finished, wait for it to pass and refresh the list.
+
+The reviewer checks the commit and merge status again before approval. It skips approval if the commit changed or GitHub cannot confirm that the pull request is mergeable.
+
+For pull requests already in the merge queue, the reviewer shows the queue position and progress. Both actions watch the existing request without submitting another approval.
 
 Check the summary to see which pull requests merged. Ctrl+C stops waiting, but GitHub can still process requests you’ve submitted.
 

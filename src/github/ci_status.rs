@@ -3,36 +3,41 @@ use console::style;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CiStatus {
     Passing,
-    Failing,
-    Pending,
-    NoChecks,
-    Unavailable,
+    OptionalFailures,
+    Blocked,
+}
+
+impl CiStatus {
+    // GitHub evaluates the base branch rules, including checks that have not reported yet.
+    pub(crate) fn from_merge_state(state: &str, is_draft: bool) -> Option<Self> {
+        match state {
+            _ if is_draft => Some(Self::Blocked),
+            "CLEAN" | "HAS_HOOKS" => Some(Self::Passing),
+            "UNSTABLE" => Some(Self::OptionalFailures),
+            "BLOCKED" | "BEHIND" | "DIRTY" | "DRAFT" => Some(Self::Blocked),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn allows_approval(self, include_failing_ci: bool) -> bool {
+        self == Self::Passing || (include_failing_ci && self == Self::OptionalFailures)
+    }
+
+    pub(crate) fn icon(self) -> console::StyledObject<&'static str> {
+        match self {
+            Self::Passing => style("✓").green(),
+            Self::OptionalFailures => style("!").yellow(),
+            Self::Blocked => style("✗").red(),
+        }
+    }
 }
 
 impl std::fmt::Display for CiStatus {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            CiStatus::Passing => write!(f, "passing"),
-            CiStatus::Failing => write!(f, "failing"),
-            CiStatus::Pending => write!(f, "pending"),
-            CiStatus::NoChecks => write!(f, "no checks"),
-            CiStatus::Unavailable => write!(f, "unavailable"),
-        }
-    }
-}
-
-impl CiStatus {
-    pub(crate) fn blocks_approval(self, allow_non_passing_ci: bool) -> bool {
-        self == Self::Unavailable || (self == Self::Failing && !allow_non_passing_ci)
-    }
-
-    pub fn icon(self) -> console::StyledObject<&'static str> {
-        match self {
-            CiStatus::Passing => style("✓").green(),
-            CiStatus::Failing => style("✗").red(),
-            CiStatus::Pending => style("●").yellow(),
-            CiStatus::NoChecks => style("○").dim(),
-            CiStatus::Unavailable => style("?").yellow(),
-        }
+        f.write_str(match self {
+            Self::Passing => "mergeable, CI green",
+            Self::OptionalFailures => "mergeable, optional checks not passing",
+            Self::Blocked => "merge blocked by GitHub",
+        })
     }
 }

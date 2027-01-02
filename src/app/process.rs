@@ -16,6 +16,8 @@ use std::{
     process::Command,
 };
 
+use camino::Utf8Path;
+use chrono::{DateTime, Utc};
 use console::style;
 use dialoguer::{theme::ColorfulTheme, Confirm, Select};
 use error_stack::{Report, ResultExt as _};
@@ -70,11 +72,10 @@ impl App {
         &self,
         repos: &[String],
         merged_pr_urls: &mut HashSet<String>,
+        mut review_state: ReviewState,
+        state_path: &Utf8Path,
+        started_at: DateTime<Utc>,
     ) -> Result<(), Report<AppError>> {
-        let state_path = ReviewState::path()?;
-        self.debug(&format!("Reading state from {}", state_path));
-        let mut review_state = ReviewState::load_from_path(&state_path)?;
-
         let mut opened = HashMap::new();
         loop {
             println!(
@@ -94,7 +95,9 @@ impl App {
                     .ok_or_else(|| Report::new(AppError::InvalidInput))
                     .attach_with(|| format!("Invalid repo format: {}", repo))?;
 
-                let prs = self.fetch_dependabot_prs_for_repo(repo).await?;
+                let prs = self
+                    .fetch_dependabot_prs_for_repo(repo, &review_state)
+                    .await?;
                 review_items.extend(prs.into_iter().map(|pr| ReviewItem {
                     repo: repo.clone(),
                     owner: owner.to_string(),
@@ -110,13 +113,16 @@ impl App {
             });
 
             if review_items.is_empty() {
-                println!("  No open Dependabot PRs found in the selected repositories.");
-                return Ok(());
+                if self.cli.since_last_run {
+                    println!("  No new or updated open Dependabot PRs found.");
+                } else {
+                    println!("  No open Dependabot PRs found in the selected repositories.");
+                }
+                break;
             }
 
             let targets = browser::unreviewed(&review_items, &review_state);
-            self.show_review(&review_items, &review_state, targets.len())
-                .await?;
+            self.show_review(&review_items, &review_state, targets.len());
 
             let (action, allow_non_passing_ci) = match self.choose_action(&review_items)? {
                 PromptChoice::Refresh => {
@@ -128,10 +134,10 @@ impl App {
                         Some(prompt) => println!("{}", prompt),
                         None => println!("  No Dependabot PRs have failing CI."),
                     }
-                    return Ok(());
+                    break;
                 }
                 PromptChoice::ApproveMergeIncludingNonPassingCi => (Action::ApproveMerge, true),
-                PromptChoice::Action(action) => (action, self.cli.allow_non_passing_ci),
+                PromptChoice::Action(action) => (action, false),
             };
 
             match action {
@@ -150,12 +156,15 @@ impl App {
                 }
                 Action::ApproveMerge => {
                     review_items.retain(|item| {
-                        let ci = item.pr.ci_status;
-                        if ci.blocks_approval(allow_non_passing_ci) {
+                        let status = &item.pr.status;
+                        if !status.allows_approval(allow_non_passing_ci)
+                            && status.queue_entry.is_none()
+                        {
+                            let reason = status.description();
                             if self.cli.dry_run {
-                                item.preview(&format!("skip (CI {ci})"));
+                                item.preview(&format!("skip ({reason})"));
                             } else {
-                                println!("  {}#{}: Skipped (CI {ci})", item.repo, item.pr.number);
+                                println!("  {}#{}: Skipped ({reason})", item.repo, item.pr.number);
                             }
                             return false;
                         }
@@ -175,7 +184,7 @@ impl App {
                             &review_items,
                             allow_non_passing_ci,
                             &mut review_state,
-                            &state_path,
+                            state_path,
                             merged_pr_urls,
                         )
                         .await?;
@@ -233,21 +242,21 @@ impl App {
                     Action::OpenUnreviewedInBrowser | Action::Rebase | Action::Recreate
                 )
             {
-                return Ok(());
+                break;
             }
 
             println!();
         }
+
+        if !self.cli.dry_run {
+            review_state.record_run(repos, started_at);
+            review_state.save_to_path(state_path)?;
+        }
+
+        Ok(())
     }
 
-    async fn show_review(
-        &self,
-        review_items: &[ReviewItem],
-        review_state: &ReviewState,
-        unread: usize,
-    ) -> Result<(), Report<AppError>> {
-        let pending_statuses = self.fetch_pending_review_statuses(review_items).await?;
-
+    fn show_review(&self, review_items: &[ReviewItem], review_state: &ReviewState, unread: usize) {
         println!(
             "  Open PRs: {} · Unreviewed updates: {unread}",
             review_items.len()
@@ -265,21 +274,26 @@ impl App {
                 .as_ref()
                 .map(|dep_update| review_state.is_previously_reviewed(dep_update))
                 .unwrap_or(false);
-            let pending_status = pending_statuses
-                .get(item.repo.as_str())
-                .and_then(|statuses| statuses.get(&item.pr.number));
-            let badges = review_badges(previously_reviewed, pending_status);
+            let status = &item.pr.status;
+            let badges = review_badges(previously_reviewed, status);
+            let icon = if status.queue_entry.is_some() {
+                style("◷").cyan()
+            } else {
+                status
+                    .ci
+                    .map_or_else(|| style("?").yellow(), CiStatus::icon)
+            };
 
             println!(
                 "    {} #{}: {} [{}]\n        {}",
-                item.pr.ci_status.icon(),
+                icon,
                 item.pr.number,
                 item.pr.title,
                 badges,
                 style(&item.pr.url).dim()
             );
-            if item.pr.ci_status == CiStatus::Unavailable {
-                println!("      CI unavailable. Approval blocked.");
+            if status.queue_entry.is_some() || status.ci != Some(CiStatus::Passing) {
+                println!("      {}", status.description());
             }
             if item.pr.dep_update.is_none() {
                 println!(
@@ -289,45 +303,46 @@ impl App {
             }
             println!();
         }
-
-        Ok(())
     }
 
     fn choose_action(&self, review_items: &[ReviewItem]) -> Result<PromptChoice, Report<AppError>> {
         if let Some(action) = self.cli.action {
+            if matches!(action, Action::ApproveMerge) && self.cli.allow_non_passing_ci {
+                return Ok(PromptChoice::ApproveMergeIncludingNonPassingCi);
+            }
+
             return Ok(PromptChoice::Action(action));
         }
-        let mut choices = vec![
-            (
-                "Approve + Merge",
-                PromptChoice::Action(Action::ApproveMerge),
-            ),
-            (
-                "Open Unreviewed in Browser",
-                PromptChoice::Action(Action::OpenUnreviewedInBrowser),
-            ),
-        ];
+        let mut choices = vec![(
+            "Approve + Merge",
+            PromptChoice::Action(Action::ApproveMerge),
+        )];
+        let mut default = 0;
 
         if review_items
             .iter()
-            .any(|item| matches!(item.pr.ci_status, CiStatus::Failing | CiStatus::Pending))
+            .any(|item| item.pr.status.ci == Some(CiStatus::OptionalFailures))
         {
+            if self.cli.allow_non_passing_ci {
+                default = choices.len();
+            }
             choices.push((
-                "Approve + Merge (including failing and pending CI)",
+                "Approve + Merge (include failing optional checks)",
                 PromptChoice::ApproveMergeIncludingNonPassingCi,
             ));
         }
 
         choices.extend([
+            (
+                "Open Unreviewed in Browser",
+                PromptChoice::Action(Action::OpenUnreviewedInBrowser),
+            ),
             ("Rebase", PromptChoice::Action(Action::Rebase)),
             ("Recreate", PromptChoice::Action(Action::Recreate)),
             ("Close", PromptChoice::Action(Action::Close)),
         ]);
 
-        if review_items
-            .iter()
-            .any(|item| item.pr.ci_status == CiStatus::Failing)
-        {
+        if review_items.iter().any(|item| item.pr.status.has_failures) {
             choices.push((
                 "Print Agent Prompt for Failing CI",
                 PromptChoice::PrintFailingCiPrompt,
@@ -339,7 +354,7 @@ impl App {
         let selection = Select::with_theme(&ColorfulTheme::default())
             .with_prompt("Choose action to apply to these PRs")
             .items(&items)
-            .default(0)
+            .default(default)
             .interact()
             .change_context(AppError::ActionSelection)
             .attach("Action selection failed")?;
@@ -439,7 +454,7 @@ impl App {
         items: &[ReviewItem],
         allow_non_passing_ci: bool,
         review_state: &mut ReviewState,
-        state_path: &camino::Utf8Path,
+        state_path: &Utf8Path,
         merged_pr_urls: &mut HashSet<String>,
     ) -> Result<(), Report<AppError>> {
         let mut contexts = HashMap::new();
@@ -454,10 +469,7 @@ impl App {
                     .await
                     .change_context(AppError::GitHubApi)
                     .attach_with(|| format!("Failed to get repo info for {}", item.repo))?;
-                entry.insert(
-                    preferred_merge_method(&repo)
-                        .map(|method| (method, repo.allow_auto_merge == Some(true))),
-                );
+                entry.insert(preferred_merge_method(&repo));
             }
         }
 
@@ -674,7 +686,144 @@ impl ReviewItem {
 mod tests {
     use std::time::Duration;
 
-    use super::{test_support::*, Request};
+    use super::{test_support::*, Request, ReviewState, Utf8Path};
+
+    #[tokio::test]
+    async fn since_last_run_only_advances_after_a_successful_live_review() {
+        let dir = tempfile::tempdir().expect("temporary directory");
+        let path = Utf8Path::from_path(dir.path())
+            .expect("UTF-8 path")
+            .join("state.toml");
+        let original = r#"
+            [settings]
+            default_orgs = ["example"]
+
+            [[entries]]
+            dep_type = "cargo"
+            dep_name = "example"
+            highest_approved_version = "1.0.0"
+        "#;
+        std::fs::write(&path, original).expect("existing config");
+
+        let (client, server) = rebase_test_client(vec![
+            (200, "[]".into()),
+            (403, r#"{"message":"Forbidden"}"#.into()),
+            (200, "[]".into()),
+            (200, "[]".into()),
+        ])
+        .await;
+
+        let mut app = merge_test_app(client);
+        app.cli.since_last_run = true;
+        app.cli.dry_run = true;
+        app.run_with_state(&path).await.expect("preview");
+        assert_eq!(std::fs::read_to_string(&path).expect("config"), original);
+
+        app.cli.dry_run = false;
+        let error = app
+            .run_with_state(&path)
+            .await
+            .expect_err("discovery failed");
+        assert!(format!("{error:?}").contains("Forbidden"));
+        assert_eq!(std::fs::read_to_string(&path).expect("config"), original);
+
+        app.cli.since_last_run = false;
+        app.run_with_state(&path).await.expect("full review");
+
+        let saved = ReviewState::load_from_path(&path).expect("saved state");
+        let first = saved.last_run("Example/Repo").expect("full review time");
+        assert!(saved.last_run("example/other").is_none());
+
+        app.cli.since_last_run = true;
+        app.cli.repo = Some("example/other".into());
+        app.run_with_state(&path).await.expect("filtered review");
+        server.await.expect("test server");
+
+        let saved = ReviewState::load_from_path(&path).expect("saved state");
+        assert_eq!(saved.last_run("example/repo"), Some(first));
+        assert!(saved.last_run("example/other").is_some());
+        assert_eq!(saved.default_orgs(), Some(vec!["example".to_owned()]));
+        assert_eq!(
+            saved.highest_approved_for("cargo", "example"),
+            Some("1.0.0")
+        );
+    }
+
+    #[tokio::test]
+    async fn since_last_run_filters_counts_and_prs_before_status_checks() {
+        // The search and pull request endpoints return different subsets of these fields.
+        let pr = |repo: &str, number: u64, updated: &str| {
+            format!(
+                r#"{{
+            "id":{number},"number":{number},"node_id":"id","url":"https://example.com",
+            "repository_url":"https://api.github.com/repos/example/{repo}",
+            "labels_url":"https://example.com","comments_url":"https://example.com",
+            "events_url":"https://example.com","html_url":"https://example.com",
+            "head":{{"ref":"dependabot/test","sha":"head"}},"base":{{"ref":"main","sha":"base"}},
+            "state":"open","title":"Update","labels":[],"assignees":[],"locked":false,"comments":0,
+            "created_at":"2026-01-01T00:00:00Z","updated_at":"{updated}",
+            "user":{{
+                "login":"dependabot[bot]","id":1,"node_id":"id","gravatar_id":"","type":"Bot",
+                "site_admin":false,"avatar_url":"https://example.com","url":"https://example.com",
+                "html_url":"https://example.com","followers_url":"https://example.com",
+                "following_url":"https://example.com","gists_url":"https://example.com",
+                "starred_url":"https://example.com","subscriptions_url":"https://example.com",
+                "organizations_url":"https://example.com","repos_url":"https://example.com",
+                "events_url":"https://example.com","received_events_url":"https://example.com"
+            }}
+        }}"#
+            )
+        };
+
+        let cutoff = "2026-01-02T00:00:00Z";
+        let old = pr("repo", 1, "2026-01-01T23:59:59Z");
+        let updated = pr("repo", 2, cutoff);
+        let unseen = pr("other", 3, "2026-01-01T00:00:00Z");
+        let search = format!(r#"{{"items":[{old},{updated},{unseen}]}}"#);
+        let status = r#"{"node_id":"id","head":{"ref":"dependabot/test","sha":"head"},"draft":false,"mergeable_state":"clean"}"#;
+
+        let (client, server) = rebase_test_client(vec![
+            (200, search.clone()),
+            (200, search),
+            (200, format!("[{old},{updated}]")),
+            (200, status.into()),
+        ])
+        .await;
+
+        let mut app = merge_test_app(client);
+        app.cli.org = vec!["example".into()];
+        app.cli.dry_run = true;
+        app.authenticated = false;
+
+        let mut state = ReviewState::default();
+        state.record_run(&["Example/Repo".into()], cutoff.parse().expect("timestamp"));
+
+        let all = app
+            .aggregate_repos_with_counts(&state)
+            .await
+            .expect("all PRs");
+        assert_eq!(all.get("example/repo"), Some(&2));
+
+        app.cli.since_last_run = true;
+        let counts = app
+            .aggregate_repos_with_counts(&state)
+            .await
+            .expect("recent PRs");
+        assert_eq!(counts.get("example/repo"), Some(&1));
+        assert_eq!(counts.get("example/other"), Some(&1));
+
+        let prs = app
+            .fetch_dependabot_prs_for_repo("example/repo", &state)
+            .await
+            .expect("fetch PRs");
+        assert_eq!(prs.len(), 1);
+        assert_eq!(prs.first().expect("updated PR").number, 2);
+        let requests = server.await.expect("test server");
+        assert!(requests
+            .last()
+            .expect("status")
+            .starts_with("GET /repos/example/repo/pulls/2 "));
+    }
 
     #[tokio::test]
     async fn tracks_posted_commands_until_the_head_changes() {

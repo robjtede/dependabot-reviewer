@@ -15,6 +15,7 @@ use std::{
 };
 
 use camino::Utf8Path;
+use chrono::{SubsecRound as _, Utc};
 use console::style;
 use error_stack::{Report, ResultExt as _};
 use octocrab::Octocrab;
@@ -28,6 +29,7 @@ use crate::{
 pub struct App {
     pub(crate) cli: Cli,
     pub(crate) octocrab: Octocrab,
+    authenticated: bool,
 }
 
 impl App {
@@ -118,7 +120,11 @@ impl App {
             Self::save_default_orgs(state_path, state, &cli.org)?;
         }
 
-        Ok(Some(Self { cli, octocrab }))
+        Ok(Some(Self {
+            cli,
+            octocrab,
+            authenticated,
+        }))
     }
 
     fn offer_gh_auth(
@@ -255,16 +261,29 @@ impl App {
     }
 
     pub async fn run(&self) -> Result<(), Report<AppError>> {
+        self.run_with_state(&ReviewState::path()?).await
+    }
+
+    async fn run_with_state(&self, state_path: &Utf8Path) -> Result<(), Report<AppError>> {
         self.debug("Starting dependabot reviewer");
+
+        // GitHub reports whole seconds. Include changes made while this review runs.
+        let started_at = Utc::now().trunc_subsecs(0);
+        self.debug(&format!("Reading state from {}", state_path));
+        let state = ReviewState::load_from_path(state_path)?;
 
         let selected_repos = if let Some(repo) = &self.cli.repo {
             self.debug(&format!("Using specified repository: {}", repo));
             vec![repo.clone()]
         } else {
-            let repo_counts = self.aggregate_repos_with_counts().await?;
+            let repo_counts = self.aggregate_repos_with_counts(&state).await?;
 
             if repo_counts.is_empty() {
-                println!("No open Dependabot PRs found in any repository.");
+                if self.cli.since_last_run {
+                    println!("No new or updated open Dependabot PRs found.");
+                } else {
+                    println!("No open Dependabot PRs found in any repository.");
+                }
                 return Ok(());
             }
 
@@ -292,7 +311,13 @@ impl App {
 
         let mut merged_pr_urls = HashSet::new();
         let result = self
-            .process_repositories(&selected_repos, &mut merged_pr_urls)
+            .process_repositories(
+                &selected_repos,
+                &mut merged_pr_urls,
+                state,
+                state_path,
+                started_at,
+            )
             .await;
 
         self.offer_notification_cleanup(&merged_pr_urls).await;

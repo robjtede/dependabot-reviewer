@@ -20,6 +20,10 @@ pub struct Cli {
     #[arg(short, long)]
     pub repo: Option<String>,
 
+    /// Only include PRs opened or updated since the last successful review of each repository.
+    #[arg(long)]
+    pub since_last_run: bool,
+
     /// Require confirmation before commenting on each PR.
     #[arg(short, long)]
     pub confirm: bool,
@@ -28,7 +32,7 @@ pub struct Cli {
     #[arg(short, long)]
     pub dry_run: bool,
 
-    /// Attempt approve+merge even when CI is pending or failing.
+    /// Include mergeable PRs with non-passing optional checks.
     #[arg(long)]
     pub allow_non_passing_ci: bool,
 
@@ -74,6 +78,16 @@ mod tests {
     use clap::Parser as _;
 
     use super::{Action, Cli, GhAuthMode};
+
+    #[test]
+    fn since_last_run_is_opt_in() {
+        let all = Cli::try_parse_from(["dependabot-reviewer"]).expect("default CLI");
+        let recent = Cli::try_parse_from(["dependabot-reviewer", "--since-last-run"])
+            .expect("filter by last run");
+
+        assert!(!all.since_last_run);
+        assert!(recent.since_last_run);
+    }
 
     #[test]
     fn edit_config_conflicts_with_save_default_orgs() {
