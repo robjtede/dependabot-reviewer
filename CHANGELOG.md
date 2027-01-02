@@ -6,6 +6,19 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 
 ## [Unreleased]
 
+## [0.2.1](https://github.com/robjtede/dependabot-reviewer/compare/v0.2.0...v0.2.1) - 2027-01-02
+
+### Added
+
+- improve Dependabot review workflows
+
+### Other
+
+- *(deps)* bump tokio from 1.54.2 to 1.55.0
+- Merge pull request #141 from robjtede/dependabot/cargo/impl-more-0.3.12
+- *(deps)* bump tokio from 1.54.1 to 1.54.2
+- *(deps)* bump impl-more from 0.3.11 to 0.3.12
+
 ## [0.2.0](https://github.com/robjtede/dependabot-reviewer/compare/v0.1.14...v0.2.0) - 2026-12-19
 
 ### Added
